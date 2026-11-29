@@ -1,10 +1,13 @@
 import {
   Injectable,
+  Inject,
+  Optional,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
+import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, In, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import { DailyTask } from '../../entities/daily-task.entity';
 import { TaskCheckLog } from '../../entities/task-check-log.entity';
 import { QuantitativeTask } from '../../entities/quantitative-task.entity';
@@ -15,8 +18,12 @@ import { SystemConfig } from '../../entities/system-config.entity';
 import { UserProfile } from '../../entities/user-profile.entity';
 import { TaskInitService } from '../task-init/task-init.service';
 import {
-  DEFAULT_DAY_BOUNDARY,
-  DEFAULT_TIMEZONE,
+  CACHE_KEYS,
+  CACHE_TTL_MS,
+  getOrSetCache,
+  loadCachedTimeConfigs,
+} from '../../common/cache-keys';
+import {
   evaluateTimeWindow,
   getEffectiveDate,
   getZonedClock,
@@ -51,14 +58,23 @@ export class DashboardService {
     @InjectRepository(UserProfile)
     private readonly profileRepository: Repository<UserProfile>,
     private readonly taskInitService: TaskInitService,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   async getTodayDashboard(userId: string) {
     const now = new Date();
-    const profile = await this.profileRepository.findOne({ where: { userId } });
-    const { dayBoundaryTime, defaultTimezone } = await this.loadTimeConfigs(
-      this.configRepository.manager,
-    );
+    const [profile, timeConfigs] = await Promise.all([
+      getOrSetCache(
+        this.cacheManager,
+        CACHE_KEYS.profileByUser(userId),
+        CACHE_TTL_MS.PROFILE,
+        () => this.profileRepository.findOne({ where: { userId } }),
+      ),
+      loadCachedTimeConfigs(this.configRepository.manager, this.cacheManager),
+    ]);
+    const { dayBoundaryTime, defaultTimezone } = timeConfigs;
 
     const userTimezone = profile?.timezone || defaultTimezone;
     const clock = getZonedClock(now, userTimezone);
@@ -210,8 +226,9 @@ export class DashboardService {
       }
 
       const profile = await manager.findOne(UserProfile, { where: { userId } });
-      const { dayBoundaryTime, defaultTimezone } = await this.loadTimeConfigs(
+      const { dayBoundaryTime, defaultTimezone } = await loadCachedTimeConfigs(
         manager,
+        this.cacheManager,
       );
       const userTimezone = profile?.timezone || defaultTimezone;
 
@@ -471,17 +488,6 @@ export class DashboardService {
     });
   }
 
-  private async loadTimeConfigs(manager: EntityManager) {
-    const configs = await manager.find(SystemConfig, {
-      where: { configKey: In(['day_boundary_time', 'default_timezone']) },
-    });
-    const map = new Map(configs.map((c) => [c.configKey, c.configValue]));
-    return {
-      dayBoundaryTime: map.get('day_boundary_time') || DEFAULT_DAY_BOUNDARY,
-      defaultTimezone: map.get('default_timezone') || DEFAULT_TIMEZONE,
-    };
-  }
-
   private async lockOrCreateDailyProgress(
     manager: EntityManager,
     userId: string,
@@ -658,9 +664,15 @@ export class DashboardService {
     const lookupSlots =
       slot === 'EARLY_MORNING' ? ['EARLY_MORNING', 'MORNING', 'ALL'] : [slot, 'ALL'];
 
-    const messages = await this.messageRepository.find({
-      where: lookupSlots.map((timeSlot) => ({ timeSlot, isActive: true })),
-    });
+    const messages = await getOrSetCache(
+      this.cacheManager,
+      CACHE_KEYS.messagesBySlots(lookupSlots),
+      CACHE_TTL_MS.MESSAGES,
+      () =>
+        this.messageRepository.find({
+          where: lookupSlots.map((timeSlot) => ({ timeSlot, isActive: true })),
+        }),
+    );
 
     if (messages.length === 0) {
       return {

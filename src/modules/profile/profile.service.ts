@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Optional } from '@nestjs/common';
+import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, Repository } from 'typeorm';
 import { UserProfile } from '../../entities/user-profile.entity';
@@ -6,8 +7,13 @@ import { SystemConfig } from '../../entities/system-config.entity';
 import { CreateProfileDto } from './dto/create-profile.dto';
 import { TaskInitService } from '../task-init/task-init.service';
 import {
-  DEFAULT_DAY_BOUNDARY,
-  DEFAULT_TIMEZONE,
+  CACHE_KEYS,
+  CACHE_TTL_MS,
+  getOrSetCache,
+  loadCachedTimeConfigs,
+  setCacheValue,
+} from '../../common/cache-keys';
+import {
   getEffectiveDate,
   getZonedClock,
   isValidTimeZone,
@@ -22,19 +28,17 @@ export class ProfileService {
     @InjectRepository(SystemConfig)
     private readonly configRepository: Repository<SystemConfig>,
     private readonly taskInitService: TaskInitService,
+    @Optional()
+    @Inject(CACHE_MANAGER)
+    private readonly cacheManager?: Cache,
   ) {}
 
   async createOrUpdateProfile(userId: string, dto: CreateProfileDto) {
     const now = new Date();
-    const boundaryConfig = await this.configRepository.findOne({
-      where: { configKey: 'day_boundary_time' },
-    });
-    const defaultTzConfig = await this.configRepository.findOne({
-      where: { configKey: 'default_timezone' },
-    });
-
-    const dayBoundaryTime = boundaryConfig?.configValue || DEFAULT_DAY_BOUNDARY;
-    const defaultTimezone = defaultTzConfig?.configValue || DEFAULT_TIMEZONE;
+    const { dayBoundaryTime, defaultTimezone } = await loadCachedTimeConfigs(
+      this.configRepository.manager,
+      this.cacheManager,
+    );
     const userTimezone = isValidTimeZone(dto.timezone)
       ? dto.timezone!
       : defaultTimezone;
@@ -47,17 +51,26 @@ export class ProfileService {
     if (dto.birthDate) {
       const [bYear, bMonth, bDay] = dto.birthDate.split('-').map(Number);
       const [cYear, cMonth, cDay] = zonedNow.dateStr.split('-').map(Number);
-      if (bYear && bMonth && bDay) {
-        let calculatedAge = cYear - bYear;
-        if (cMonth < bMonth || (cMonth === bMonth && cDay < bDay)) {
-          calculatedAge--;
-        }
-        if (calculatedAge >= 10 && calculatedAge <= 120) {
-          age = calculatedAge;
-        }
+      if (!bYear || !bMonth || !bDay) {
+        throw new BadRequestException('Ngày sinh không đúng định dạng YYYY-MM-DD');
       }
+      let calculatedAge = cYear - bYear;
+      if (cMonth < bMonth || (cMonth === bMonth && cDay < bDay)) {
+        calculatedAge--;
+      }
+      if (calculatedAge < 12 || calculatedAge > 100) {
+        throw new BadRequestException(
+          'Độ tuổi theo dõi phù hợp là từ 12 đến 100 tuổi',
+        );
+      }
+      age = calculatedAge;
     }
-    if (!age || age < 10) age = 22;
+    if (!age) age = 22;
+    if (age < 12 || age > 100) {
+      throw new BadRequestException(
+        'Độ tuổi theo dõi phù hợp là từ 12 đến 100 tuổi',
+      );
+    }
 
     // 1. Calculate BMI (Asian BMI 5 levels - WHO WPRO & VN MoH)
     const heightM = dto.heightCm / 100;
@@ -96,10 +109,10 @@ export class ProfileService {
     else if (bmiCategory === 'OBESE_I') targetCalories = Math.max(bmr, tdee - 400);
     else if (bmiCategory === 'OBESE_II') targetCalories = Math.max(bmr, tdee - 500);
 
-    // 4. Target Water (32.5 ml/kg rounded to 100ml, clamped 1500..3500)
+    // 4. Target Water (35 ml/kg rounded to 100ml, clamped 1500..3500)
     const targetWaterMl = Math.min(
       3500,
-      Math.max(1500, Math.round((dto.weightKg * 32.5) / 100) * 100),
+      Math.max(1500, Math.round((dto.weightKg * 35) / 100) * 100),
     );
 
     // 5. Target Steps
@@ -157,6 +170,13 @@ export class ProfileService {
       return persisted;
     });
 
+    await setCacheValue(
+      this.cacheManager,
+      CACHE_KEYS.profileByUser(userId),
+      savedProfile,
+      CACHE_TTL_MS.PROFILE,
+    );
+
     return {
       message: 'Lưu hồ sơ cá nhân và khởi tạo hành trình thành công',
       profile: this.toProfileResponse(savedProfile),
@@ -164,7 +184,12 @@ export class ProfileService {
   }
 
   async getProfile(userId: string) {
-    const profile = await this.profileRepository.findOne({ where: { userId } });
+    const profile = await getOrSetCache(
+      this.cacheManager,
+      CACHE_KEYS.profileByUser(userId),
+      CACHE_TTL_MS.PROFILE,
+      () => this.profileRepository.findOne({ where: { userId } }),
+    );
     if (!profile) {
       return { profile: null };
     }

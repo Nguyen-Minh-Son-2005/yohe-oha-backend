@@ -5,6 +5,7 @@ import {
   CreateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { DailyTask } from './daily-task.entity';
 import { User } from './user.entity';
@@ -14,6 +15,7 @@ export class TaskCheckLog {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
+  @Index('IDX_task_check_logs_task_id')
   @Column({ type: 'uuid', name: 'task_id' })
   taskId: string;
 
@@ -21,6 +23,7 @@ export class TaskCheckLog {
   @JoinColumn({ name: 'task_id' })
   task: DailyTask;
 
+  @Index('IDX_task_check_logs_user_id')
   @Column({ type: 'uuid', name: 'user_id' })
   userId: string;
 

@@ -5,6 +5,7 @@ import {
   CreateDateColumn,
   ManyToOne,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { QuantitativeTask } from './quantitative-task.entity';
 import { User } from './user.entity';
@@ -14,6 +15,7 @@ export class QuantitativeLog {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
+  @Index('IDX_quantitative_logs_quant_task_id')
   @Column({ type: 'uuid', name: 'quantitative_task_id' })
   quantitativeTaskId: string;
 
@@ -21,6 +23,7 @@ export class QuantitativeLog {
   @JoinColumn({ name: 'quantitative_task_id' })
   quantitativeTask: QuantitativeTask;
 
+  @Index('IDX_quantitative_logs_user_id')
   @Column({ type: 'uuid', name: 'user_id' })
   userId: string;
 

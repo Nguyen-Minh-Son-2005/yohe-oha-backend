@@ -4,9 +4,9 @@ services:
     container_name: yohe-oha-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: yohe_user
-      POSTGRES_PASSWORD: yohe_dev_password
-      POSTGRES_DB: yohe_oha
+      POSTGRES_USER: ${DB_USERNAME:-yohe_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_DATABASE:-yohe_oha}
     ports:
       - "5432:5432"
     volumes:

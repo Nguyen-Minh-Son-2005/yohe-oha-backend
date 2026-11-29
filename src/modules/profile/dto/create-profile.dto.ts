@@ -17,8 +17,8 @@ export class CreateProfileDto {
 
   @IsOptional()
   @IsInt({ message: 'Tuổi phải là số nguyên' })
-  @Min(10, { message: 'Tuổi tối thiểu là 10' })
-  @Max(120, { message: 'Tuổi tối đa là 120' })
+  @Min(12, { message: 'Tuổi tối thiểu là 12' })
+  @Max(100, { message: 'Tuổi tối đa là 100' })
   age?: number;
 
   @IsString()

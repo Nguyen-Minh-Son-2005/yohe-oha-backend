@@ -22,4 +22,7 @@ jobs:
           cache: npm
 
       - run: npm ci --include=dev
+      - run: npm run lint
+      - run: npm test
       - run: npm run build
+      - run: npm audit --omit=dev --audit-level=high

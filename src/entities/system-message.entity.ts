@@ -3,8 +3,10 @@ import {
   PrimaryGeneratedColumn,
   Column,
   CreateDateColumn,
+  Index,
 } from 'typeorm';
 
+@Index('IDX_system_messages_slot_active', ['timeSlot', 'isActive'])
 @Entity('system_messages')
 export class SystemMessage {
   @PrimaryGeneratedColumn('uuid')

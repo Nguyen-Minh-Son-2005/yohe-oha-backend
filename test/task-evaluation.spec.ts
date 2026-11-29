@@ -180,6 +180,69 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
     expect(res.mainTasks[0].title).toBe('Bữa sáng lành mạnh');
   });
 
+  it('getTodayDashboard should reuse cached profile, time configs, and messages on subsequent calls', async () => {
+    const cacheStore = new Map<string, unknown>();
+    const cacheManager = {
+      get: jest.fn((key: string) => Promise.resolve(cacheStore.get(key))),
+      set: jest.fn((key: string, val: unknown) => {
+        cacheStore.set(key, val);
+        return Promise.resolve();
+      }),
+      del: jest.fn(),
+    };
+    const taskRepo = {
+      count: jest.fn().mockResolvedValue(5),
+      find: jest.fn().mockResolvedValue([]),
+    };
+    const quantRepo = {
+      count: jest.fn().mockResolvedValue(2),
+      find: jest.fn().mockResolvedValue([]),
+    };
+    const progressRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+    };
+    const messageRepo = {
+      find: jest.fn().mockResolvedValue([
+        { content: 'Chào {time}!', category: 'INSPIRATION', timeSlot: 'ALL', isActive: true },
+      ]),
+    };
+    const configRepo = {
+      manager: {
+        find: jest.fn().mockResolvedValue([
+          { configKey: 'day_boundary_time', configValue: '04:30' },
+          { configKey: 'default_timezone', configValue: 'Asia/Ho_Chi_Minh' },
+        ]),
+      },
+    };
+    const profileRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        userId: 'u-cache',
+        timezone: 'Asia/Ho_Chi_Minh',
+        sleepTime: '23:00',
+        wakeTime: '06:30',
+      }),
+    };
+
+    const service = new DashboardService(
+      { transaction: jest.fn() } as any,
+      taskRepo as any,
+      quantRepo as any,
+      progressRepo as any,
+      messageRepo as any,
+      configRepo as any,
+      profileRepo as any,
+      {} as any,
+      cacheManager as any,
+    );
+
+    await service.getTodayDashboard('u-cache');
+    await service.getTodayDashboard('u-cache');
+
+    expect(profileRepo.findOne).toHaveBeenCalledTimes(1);
+    expect(configRepo.manager.find).toHaveBeenCalledTimes(1);
+    expect(messageRepo.find).toHaveBeenCalledTimes(1);
+  });
+
   it('incrementQuantitative should ignore duplicate clientEventId idempotently', async () => {
     const quantTask = {
       id: 'q1',
@@ -327,10 +390,12 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
   });
 });
 
-describe('ProfileService (Health Metrics & BMR Safe Floor)', () => {
-  it('should compute Asian BMI, Mifflin-St Jeor BMR/TDEE and clamp targetCalories >= BMR', async () => {
+describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Caching)', () => {
+  it('should compute Asian BMI, Mifflin-St Jeor BMR/TDEE, 35 ml/kg water, clamp targetCalories >= BMR, and populate cache', async () => {
     const configRepo = {
-      findOne: jest.fn().mockResolvedValue(null),
+      manager: {
+        find: jest.fn().mockResolvedValue([]),
+      },
     };
     const taskInitService = {
       initializeTasksForDate: jest.fn().mockResolvedValue(undefined),
@@ -346,16 +411,33 @@ describe('ProfileService (Health Metrics & BMR Safe Floor)', () => {
     const dataSource = {
       transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
     };
+    const cacheStore = new Map<string, unknown>();
+    const cacheManager = {
+      get: jest.fn((key: string) => Promise.resolve(cacheStore.get(key))),
+      set: jest.fn((key: string, val: unknown) => {
+        cacheStore.set(key, val);
+        return Promise.resolve();
+      }),
+      del: jest.fn((key: string) => {
+        cacheStore.delete(key);
+        return Promise.resolve();
+      }),
+    };
+    const profileRepo = {
+      findOne: jest.fn(),
+    };
 
     const service = new ProfileService(
       dataSource as any,
-      {} as any,
+      profileRepo as any,
       configRepo as any,
       taskInitService,
+      cacheManager as any,
     );
 
     // Sedentary OBESE_II female: BMR ~ 10*90 + 6.25*155 - 5*45 - 161 = 1482.75 -> 1483
     // TDEE = 1483 * 1.2 = 1780, tdee - 500 = 1280 < 1483 -> clamped to BMR (1483)
+    // Water = 90 * 35 = 3150 -> rounded to 100ml = 3200ml
     const res = await service.createOrUpdateProfile('u1', {
       age: 45,
       gender: 'FEMALE',
@@ -372,6 +454,64 @@ describe('ProfileService (Health Metrics & BMR Safe Floor)', () => {
     expect(res.profile.bmiCategory).toBe('OBESE_II');
     expect(res.profile.bmr).toBe(1483);
     expect(res.profile.targetCalories).toBeGreaterThanOrEqual(res.profile.bmr);
+    expect(res.profile.targetWaterMl).toBe(3200);
     expect(res.profile.timezone).toBe('Asia/Ho_Chi_Minh');
+
+    // Subsequent getProfile('u1') should hit cache without querying DB
+    const cachedProfileRes = await service.getProfile('u1');
+    expect(cachedProfileRes.profile?.targetWaterMl).toBe(3200);
+    expect(profileRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it('should compute 60 kg user water target as 2100 ml (35 ml/kg) and reject age < 12', async () => {
+    const configRepo = {
+      manager: {
+        find: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const taskInitService = {
+      initializeTasksForDate: jest.fn().mockResolvedValue(undefined),
+    } as unknown as TaskInitService;
+
+    const manager = {
+      findOne: jest.fn().mockResolvedValue(null),
+      create: jest.fn((_cls: any, data: any) => ({ ...data })),
+      save: jest.fn((_cls: any, entity: any) =>
+        Promise.resolve({ id: 'p2', ...entity }),
+      ),
+    };
+    const dataSource = {
+      transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
+    };
+
+    const service = new ProfileService(
+      dataSource as any,
+      {} as any,
+      configRepo as any,
+      taskInitService,
+    );
+
+    const res = await service.createOrUpdateProfile('u2', {
+      age: 22,
+      gender: 'MALE',
+      heightCm: 170,
+      weightKg: 60,
+      activityLevel: 'LIGHT',
+      wakeTime: '06:30',
+      sleepTime: '22:30',
+    });
+    expect(res.profile.targetWaterMl).toBe(2100);
+
+    await expect(
+      service.createOrUpdateProfile('u3', {
+        age: 11,
+        gender: 'MALE',
+        heightCm: 150,
+        weightKg: 45,
+        activityLevel: 'LIGHT',
+        wakeTime: '06:30',
+        sleepTime: '22:30',
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });
