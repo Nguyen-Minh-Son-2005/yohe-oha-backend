@@ -2,6 +2,7 @@ import {
   Injectable,
   ConflictException,
   UnauthorizedException,
+  BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -20,8 +21,27 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto) {
+    const cleanEmail = dto.email.trim().toLowerCase();
+    const cleanNickname = dto.nickname.trim();
+
+    // Anti-spam: Blacklist disposable/temp email domains
+    const DISPOSABLE_DOMAINS = [
+      'mailinator.com',
+      '10minutemail.com',
+      'temp-mail.org',
+      'guerrillamail.com',
+      'sharklasers.com',
+      'throwawaymail.com',
+      'yopmail.com',
+      'trashmail.com',
+    ];
+    const emailParts = cleanEmail.split('@');
+    if (emailParts.length === 2 && DISPOSABLE_DOMAINS.includes(emailParts[1])) {
+      throw new BadRequestException('Hệ thống không chấp nhận địa chỉ email tạm thời');
+    }
+
     const existing = await this.userRepository.findOne({
-      where: { email: dto.email.toLowerCase() },
+      where: { email: cleanEmail },
     });
 
     if (existing) {
@@ -32,9 +52,9 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.password, salt);
 
     const user = this.userRepository.create({
-      email: dto.email.toLowerCase(),
+      email: cleanEmail,
       passwordHash,
-      nickname: dto.nickname,
+      nickname: cleanNickname,
       role: 'USER',
     });
 

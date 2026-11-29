@@ -21,6 +21,9 @@ export class UserProfile {
   @JoinColumn({ name: 'user_id' })
   user: User;
 
+  @Column({ type: 'date', name: 'birth_date', nullable: true })
+  birthDate?: string;
+
   @Column({ type: 'int' })
   age: number;
 
@@ -54,6 +57,12 @@ export class UserProfile {
   @Column({ type: 'float' })
   bmi: number;
 
+  @Column({ type: 'varchar', length: 50, name: 'bmi_category', nullable: true })
+  bmiCategory?: string; // UNDERWEIGHT, NORMAL, OVERWEIGHT, OBESE_I, OBESE_II
+
+  @Column({ type: 'int', name: 'target_calories', nullable: true })
+  targetCalories?: number;
+
   @Column({ type: 'float' })
   bmr: number;
 
@@ -66,12 +75,15 @@ export class UserProfile {
   @Column({ type: 'int', name: 'target_steps', default: 8000 })
   targetSteps: number;
 
+  @Column({ type: 'varchar', length: 64, default: 'Asia/Ho_Chi_Minh' })
+  timezone: string;
+
   @Column({ type: 'jsonb', default: {} })
   preferences: Record<string, any>;
 
-  @CreateDateColumn({ name: 'created_at' })
+  @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;
 
-  @UpdateDateColumn({ name: 'updated_at' })
+  @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt: Date;
 }

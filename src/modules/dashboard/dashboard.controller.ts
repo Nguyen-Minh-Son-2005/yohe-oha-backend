@@ -16,7 +16,7 @@ import { User } from '../../entities/user.entity';
 @Controller()
 @UseGuards(JwtAuthGuard)
 export class DashboardController {
-  constructor(private dashboardService: DashboardService) {}
+  constructor(private readonly dashboardService: DashboardService) {}
 
   @Get('dashboard/today')
   getTodayDashboard(@GetUser() user: User) {
@@ -29,7 +29,12 @@ export class DashboardController {
     @Param('id') taskId: string,
     @Body() dto: CheckTaskDto,
   ) {
-    return this.dashboardService.checkTask(user.id, taskId, dto?.clientTime);
+    return this.dashboardService.checkTask(
+      user.id,
+      taskId,
+      dto?.clientTime,
+      dto?.clientEventId,
+    );
   }
 
   @Post('quantitative/:id/increment')
@@ -38,11 +43,25 @@ export class DashboardController {
     @Param('id') taskId: string,
     @Body() dto: IncrementQuantitativeDto,
   ) {
-    return this.dashboardService.incrementQuantitative(user.id, taskId, dto?.amount);
+    return this.dashboardService.incrementQuantitative(
+      user.id,
+      taskId,
+      dto?.amount,
+      dto?.clientEventId,
+    );
   }
 
   @Post('mini-events/:id/complete')
-  completeMiniEvent(@GetUser() user: User, @Param('id') taskId: string) {
-    return this.dashboardService.completeMiniEvent(user.id, taskId);
+  completeMiniEvent(
+    @GetUser() user: User,
+    @Param('id') taskId: string,
+    @Body() dto?: CheckTaskDto,
+  ) {
+    return this.dashboardService.completeMiniEvent(
+      user.id,
+      taskId,
+      dto?.clientTime,
+      dto?.clientEventId,
+    );
   }
 }

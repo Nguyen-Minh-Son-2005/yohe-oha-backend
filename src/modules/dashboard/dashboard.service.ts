@@ -4,7 +4,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { DailyTask } from '../../entities/daily-task.entity';
 import { TaskCheckLog } from '../../entities/task-check-log.entity';
 import { QuantitativeTask } from '../../entities/quantitative-task.entity';
@@ -13,439 +13,668 @@ import { DailyProgress } from '../../entities/daily-progress.entity';
 import { SystemMessage } from '../../entities/system-message.entity';
 import { SystemConfig } from '../../entities/system-config.entity';
 import { UserProfile } from '../../entities/user-profile.entity';
+import { TaskInitService } from '../task-init/task-init.service';
+import {
+  DEFAULT_DAY_BOUNDARY,
+  DEFAULT_TIMEZONE,
+  evaluateTimeWindow,
+  getEffectiveDate,
+  getZonedClock,
+  resolveScheduleSlot,
+  ZonedClock,
+} from '../../common/time.utils';
+
+export interface ProgressSummary {
+  mainTaskPoints: number;
+  quantitativePoints: number;
+  eventVaultPoints: number;
+  isVaultUnlocked: boolean;
+  completionRate: number;
+  totalPointsEarned: number;
+  totalMaxPoints: number;
+}
 
 @Injectable()
 export class DashboardService {
   constructor(
+    private readonly dataSource: DataSource,
     @InjectRepository(DailyTask)
-    private taskRepository: Repository<DailyTask>,
-    @InjectRepository(TaskCheckLog)
-    private checkLogRepository: Repository<TaskCheckLog>,
+    private readonly taskRepository: Repository<DailyTask>,
     @InjectRepository(QuantitativeTask)
-    private quantTaskRepository: Repository<QuantitativeTask>,
-    @InjectRepository(QuantitativeLog)
-    private quantLogRepository: Repository<QuantitativeLog>,
+    private readonly quantTaskRepository: Repository<QuantitativeTask>,
     @InjectRepository(DailyProgress)
-    private progressRepository: Repository<DailyProgress>,
+    private readonly progressRepository: Repository<DailyProgress>,
     @InjectRepository(SystemMessage)
-    private messageRepository: Repository<SystemMessage>,
+    private readonly messageRepository: Repository<SystemMessage>,
     @InjectRepository(SystemConfig)
-    private configRepository: Repository<SystemConfig>,
+    private readonly configRepository: Repository<SystemConfig>,
     @InjectRepository(UserProfile)
-    private profileRepository: Repository<UserProfile>,
+    private readonly profileRepository: Repository<UserProfile>,
+    private readonly taskInitService: TaskInitService,
   ) {}
 
   async getTodayDashboard(userId: string) {
-    const today = new Date().toISOString().split('T')[0];
     const now = new Date();
+    const profile = await this.profileRepository.findOne({ where: { userId } });
+    const { dayBoundaryTime, defaultTimezone } = await this.loadTimeConfigs(
+      this.configRepository.manager,
+    );
 
-    // 1. Get dynamic message from system_messages (context-aware with user schedule)
-    const message = await this.getRandomMessage(userId, now);
+    const userTimezone = profile?.timezone || defaultTimezone;
+    const clock = getZonedClock(now, userTimezone);
+    const effectiveDate = getEffectiveDate(now, userTimezone, dayBoundaryTime);
 
-    // 2. Get Quantitative Tasks (Water & Steps)
-    const quantitativeTasks = await this.quantTaskRepository.find({
-      where: { userId, taskDate: today },
-    });
+    // Lazy generation on a new biological day (post 04:30) when profile exists
+    if (profile) {
+      const [taskCount, quantCount] = await Promise.all([
+        this.taskRepository.count({ where: { userId, taskDate: effectiveDate } }),
+        this.quantTaskRepository.count({
+          where: { userId, taskDate: effectiveDate },
+        }),
+      ]);
 
-    // 3. Get Main Tasks and Mini Events
-    const allTasks = await this.taskRepository.find({
-      where: { userId, taskDate: today },
-      order: { startTime: 'ASC' },
-    });
-
-    // Recompute task status based on current time
-    const currentTimeStr = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
-    const mainTasks: DailyTask[] = [];
-    const miniEvents: any[] = [];
-
-    for (const task of allTasks) {
-      if (task.taskType === 'MINI_EVENT') {
-        // Calculate remaining seconds if still pending
-        let remainingSeconds = 0;
-        if (task.status !== 'COMPLETED' && task.durationMinutes) {
-          const createdAt = new Date(task.createdAt).getTime();
-          const expireAt = createdAt + task.durationMinutes * 60 * 1000;
-          remainingSeconds = Math.max(0, Math.floor((expireAt - now.getTime()) / 1000));
-          if (remainingSeconds === 0 && task.status === 'UPCOMING') {
-            task.status = 'MISSED';
-            await this.taskRepository.save(task);
-          }
-        }
-        miniEvents.push({
-          ...task,
-          remainingSeconds,
+      if (taskCount === 0 || quantCount === 0) {
+        await this.dataSource.transaction(async (manager) => {
+          await this.taskInitService.initializeTasksForDate(
+            manager,
+            userId,
+            profile,
+            effectiveDate,
+            {
+              applyMidDayRule: false,
+              currentTimeStr: clock.timeStr,
+              dayBoundaryTime,
+            },
+          );
         });
-      } else {
-        // Main task dynamic status check
-        if (task.status === 'UPCOMING' || task.status === 'ONGOING') {
-          const { status } = this.evaluateTimeWindow(task, currentTimeStr);
-          if (task.status !== status) {
-            task.status = status;
-            await this.taskRepository.save(task);
-          }
-        }
-        mainTasks.push(task);
       }
     }
 
-    // 4. Get or initialize DailyProgress
-    let progress = await this.progressRepository.findOne({
-      where: { userId, progressDate: today },
-    });
+    const [quantitativeTasks, allTasks, progress, message] = await Promise.all([
+      this.quantTaskRepository.find({
+        where: { userId, taskDate: effectiveDate },
+      }),
+      this.taskRepository.find({
+        where: { userId, taskDate: effectiveDate },
+        order: { startTime: 'ASC' },
+      }),
+      this.progressRepository.findOne({
+        where: { userId, progressDate: effectiveDate },
+      }),
+      this.getRandomMessage(clock, profile, dayBoundaryTime),
+    ]);
 
-    if (!progress) {
-      progress = this.progressRepository.create({
-        userId,
-        progressDate: today,
-        mainTaskPoints: 0,
-        quantitativePoints: 0,
-        eventVaultPoints: 0,
-        isVaultUnlocked: false,
-        completionRate: 0,
-      });
-      await this.progressRepository.save(progress);
+    // Pure-read dynamic status evaluation in RAM (no DB writes during GET)
+    const mainTasks: Record<string, unknown>[] = [];
+    const miniEvents: Record<string, unknown>[] = [];
+
+    for (const task of allTasks) {
+      if (task.taskType === 'MINI_EVENT') {
+        let remainingSeconds = 0;
+        let computedStatus = task.status;
+
+        if (task.status !== 'COMPLETED' && task.durationMinutes) {
+          const createdAtMs = new Date(task.createdAt).getTime();
+          const expireAtMs = createdAtMs + task.durationMinutes * 60 * 1000;
+          remainingSeconds = Math.max(
+            0,
+            Math.floor((expireAtMs - now.getTime()) / 1000),
+          );
+          if (remainingSeconds === 0 && task.status === 'UPCOMING') {
+            computedStatus = 'MISSED';
+          }
+        }
+
+        miniEvents.push(
+          this.serializeTask(task, computedStatus, remainingSeconds),
+        );
+      } else {
+        let computedStatus = task.status;
+        if (task.status === 'UPCOMING' || task.status === 'ONGOING') {
+          computedStatus = evaluateTimeWindow(
+            task,
+            clock.timeStr,
+            dayBoundaryTime,
+          ).status;
+        }
+        mainTasks.push(this.serializeTask(task, computedStatus));
+      }
     }
 
-    // 5. Calculate total potential max points & realtime percentage
-    const maxMainPoints = mainTasks.reduce((sum, t) => sum + t.basePoints * 2, 0); // max is x2
-    const maxQuantPoints = quantitativeTasks.reduce((sum, q) => sum + q.maxPoints, 0);
-    const totalMax = maxMainPoints + maxQuantPoints;
-
-    let pointsEarnedTotal = progress.mainTaskPoints + progress.quantitativePoints;
-    if (progress.isVaultUnlocked) {
-      pointsEarnedTotal += progress.eventVaultPoints;
-    }
-
-    const completionRate = totalMax > 0 ? parseFloat(((pointsEarnedTotal / totalMax) * 100).toFixed(1)) : 0;
-
-    if (progress.completionRate !== completionRate) {
-      progress.completionRate = completionRate;
-      await this.progressRepository.save(progress);
-    }
+    const progressSummary = this.computeProgressSummary(
+      progress,
+      allTasks.filter((t) => t.taskType !== 'MINI_EVENT'),
+      quantitativeTasks,
+    );
 
     return {
-      date: today,
-      currentTime: currentTimeStr,
+      date: effectiveDate,
+      currentTime: clock.timeStr,
+      timezone: userTimezone,
+      dayBoundaryTime,
       message,
-      progress: {
-        mainTaskPoints: progress.mainTaskPoints,
-        quantitativePoints: progress.quantitativePoints,
-        eventVaultPoints: progress.eventVaultPoints,
-        isVaultUnlocked: progress.isVaultUnlocked,
-        completionRate: progress.completionRate,
-        totalPointsEarned: pointsEarnedTotal,
-        totalMaxPoints: totalMax,
-      },
-      quantitativeTasks: quantitativeTasks.map((q) => ({
-        ...q,
-        percentage: q.targetValue > 0 ? Math.min(100, Math.round((q.currentValue / q.targetValue) * 100)) : 0,
-      })),
+      progress: progressSummary,
+      quantitativeTasks: quantitativeTasks.map((q) => this.serializeQuantTask(q)),
       mainTasks,
       miniEvents,
     };
   }
 
-  async checkTask(userId: string, taskId: string, clientTimeStr?: string) {
-    const task = await this.taskRepository.findOne({
-      where: { id: taskId, userId },
-    });
+  async checkTask(
+    userId: string,
+    taskId: string,
+    clientTimeStr?: string,
+    clientEventId?: string,
+  ) {
+    return this.dataSource.transaction(async (manager) => {
+      // Lock the target task first so concurrent retries with the same clientEventId serialize cleanly
+      const task = await manager
+        .createQueryBuilder(DailyTask, 'task')
+        .setLock('pessimistic_write')
+        .where('task.id = :taskId AND task.userId = :userId', {
+          taskId,
+          userId,
+        })
+        .getOne();
 
-    if (!task) {
-      throw new NotFoundException('Không tìm thấy nhiệm vụ');
-    }
+      if (!task) {
+        throw new NotFoundException('Không tìm thấy nhiệm vụ');
+      }
 
-    if (task.status === 'COMPLETED') {
-      throw new BadRequestException('Nhiệm vụ này đã được hoàn thành trước đó');
-    }
+      if (clientEventId) {
+        const existingLog = await manager.findOne(TaskCheckLog, {
+          where: { clientEventId, userId },
+        });
+        if (existingLog) {
+          const updatedProgress = await this.computeProgressInTx(
+            manager,
+            userId,
+            task.taskDate,
+          );
+          return {
+            message: 'Lượt check-in này đã được ghi nhận trước đó',
+            pointsAwarded: existingLog.pointsAwarded,
+            checkType: existingLog.checkType,
+            isVaultUnlocked: updatedProgress.isVaultUnlocked,
+            justUnlockedVault: false,
+            vaultPointsReleased: 0,
+            alreadyProcessed: true,
+            task: this.serializeTask(task),
+            updatedProgress,
+          };
+        }
+      }
 
-    const serverNow = new Date();
-    const clientTime = clientTimeStr ? new Date(clientTimeStr) : serverNow;
+      if (task.status === 'COMPLETED') {
+        throw new BadRequestException('Nhiệm vụ này đã được hoàn thành trước đó');
+      }
 
-    const currentHour = serverNow.getHours().toString().padStart(2, '0');
-    const currentMin = serverNow.getMinutes().toString().padStart(2, '0');
-    const currentTimeStr = `${currentHour}:${currentMin}`;
-
-    const { inExactWindow, inBufferWindow, isTooEarly, isTooLate } = this.evaluateTimeWindow(task, currentTimeStr);
-
-    if (isTooEarly) {
-      throw new BadRequestException(
-        `Chưa đến thời gian thực hiện nhiệm vụ này (Bắt đầu lúc ${task.startTime}, có thể check sớm trước ${task.bufferMinutes} phút)`,
+      const profile = await manager.findOne(UserProfile, { where: { userId } });
+      const { dayBoundaryTime, defaultTimezone } = await this.loadTimeConfigs(
+        manager,
       );
-    }
+      const userTimezone = profile?.timezone || defaultTimezone;
 
-    if (isTooLate || (!inExactWindow && !inBufferWindow)) {
-      throw new BadRequestException(
-        'Đã quá khung giờ thực hiện nhiệm vụ (kể cả thời gian biên), nhiệm vụ đã bị tính là bỏ lỡ',
-      );
-    }
+      const serverNow = new Date();
+      const clientTime = clientTimeStr ? new Date(clientTimeStr) : serverNow;
+      const clock = getZonedClock(serverNow, userTimezone);
 
-    // Exact window gets 2x points, buffer window gets 1x
-    const multiplier = inExactWindow ? 2 : 1;
-    const pointsAwarded = task.basePoints * multiplier;
-    const checkType = inExactWindow ? 'EXACT_WINDOW' : 'BUFFER_WINDOW';
+      const { inExactWindow, inBufferWindow, isTooEarly, isTooLate } =
+        evaluateTimeWindow(task, clock.timeStr, dayBoundaryTime);
 
-    task.status = 'COMPLETED';
-    await this.taskRepository.save(task);
+      if (isTooEarly) {
+        throw new BadRequestException(
+          `Chưa đến thời gian thực hiện nhiệm vụ này (Bắt đầu lúc ${task.startTime}, có thể check sớm trước ${task.bufferMinutes} phút)`,
+        );
+      }
 
-    // Save check log
-    const log = this.checkLogRepository.create({
-      taskId: task.id,
-      userId,
-      checkedAt: serverNow,
-      clientTime,
-      pointsAwarded,
-      checkType,
-    });
-    await this.checkLogRepository.save(log);
+      if (isTooLate || (!inExactWindow && !inBufferWindow)) {
+        throw new BadRequestException(
+          'Đã quá khung giờ thực hiện nhiệm vụ (kể cả thời gian biên), nhiệm vụ đã bị tính là bỏ lỡ',
+        );
+      }
 
-    // Update Daily Progress
-    const today = task.taskDate;
-    let progress = await this.progressRepository.findOne({
-      where: { userId, progressDate: today },
-    });
+      const multiplier = inExactWindow ? 2 : 1;
+      const pointsAwarded = task.basePoints * multiplier;
+      const checkType = inExactWindow ? 'EXACT_WINDOW' : 'BUFFER_WINDOW';
 
-    if (!progress) {
-      progress = this.progressRepository.create({
+      task.status = 'COMPLETED';
+      const savedTask = await manager.save(DailyTask, task);
+
+      const log = manager.create(TaskCheckLog, {
+        taskId: task.id,
         userId,
-        progressDate: today,
+        checkedAt: serverNow,
+        clientTime,
+        pointsAwarded,
+        checkType,
+        clientEventId: clientEventId ?? null,
+      });
+      await manager.save(TaskCheckLog, log);
+
+      const progress = await this.lockOrCreateDailyProgress(
+        manager,
+        userId,
+        task.taskDate,
+      );
+      progress.mainTaskPoints += pointsAwarded;
+
+      let justUnlockedVault = false;
+      if (task.category === 'SLEEP' && !progress.isVaultUnlocked) {
+        progress.isVaultUnlocked = true;
+        justUnlockedVault = true;
+      }
+
+      const updatedProgress = await this.recomputeAndSaveProgress(
+        manager,
+        progress,
+      );
+
+      return {
+        message: inExactWindow
+          ? `Tuyệt vời! Bạn hoàn thành đúng khung giờ và nhận x2 điểm (+${pointsAwarded} điểm)!`
+          : `Bạn đã hoàn thành nhiệm vụ (+${pointsAwarded} điểm). Hãy cố gắng check đúng giờ hơn nhé!`,
+        pointsAwarded,
+        checkType,
+        isVaultUnlocked: updatedProgress.isVaultUnlocked,
+        justUnlockedVault,
+        vaultPointsReleased: justUnlockedVault
+          ? updatedProgress.eventVaultPoints
+          : 0,
+        alreadyProcessed: false,
+        task: this.serializeTask(savedTask),
+        updatedProgress,
+      };
+    });
+  }
+
+  async incrementQuantitative(
+    userId: string,
+    taskId: string,
+    customAmount?: number,
+    clientEventId?: string,
+  ) {
+    return this.dataSource.transaction(async (manager) => {
+      const task = await manager
+        .createQueryBuilder(QuantitativeTask, 'qtask')
+        .setLock('pessimistic_write')
+        .where('qtask.id = :taskId AND qtask.userId = :userId', {
+          taskId,
+          userId,
+        })
+        .getOne();
+
+      if (!task) {
+        throw new NotFoundException('Không tìm thấy nhiệm vụ định lượng');
+      }
+
+      if (clientEventId) {
+        const existingLog = await manager.findOne(QuantitativeLog, {
+          where: { clientEventId, userId },
+        });
+        if (existingLog) {
+          const updatedProgress = await this.computeProgressInTx(
+            manager,
+            userId,
+            task.taskDate,
+          );
+          return {
+            message: 'Lượt cập nhật này đã được ghi nhận trước đó',
+            task: this.serializeQuantTask(task),
+            pointsDiff: 0,
+            alreadyProcessed: true,
+            updatedProgress,
+          };
+        }
+      }
+
+      const increment =
+        customAmount && customAmount > 0 ? customAmount : task.stepIncrement;
+      task.currentValue += increment;
+
+      const ratio =
+        task.targetValue > 0 ? Math.min(1, task.currentValue / task.targetValue) : 0;
+      const newPointsEarned = Math.round(task.maxPoints * ratio);
+      const pointsDiff = newPointsEarned - task.pointsEarned;
+      task.pointsEarned = newPointsEarned;
+
+      const savedTask = await manager.save(QuantitativeTask, task);
+
+      const log = manager.create(QuantitativeLog, {
+        quantitativeTaskId: task.id,
+        userId,
+        incrementValue: increment,
+        clientEventId: clientEventId ?? null,
+        loggedAt: new Date(),
+      });
+      await manager.save(QuantitativeLog, log);
+
+      const progress = await this.lockOrCreateDailyProgress(
+        manager,
+        userId,
+        task.taskDate,
+      );
+      if (pointsDiff > 0) {
+        progress.quantitativePoints += pointsDiff;
+      }
+
+      const updatedProgress = await this.recomputeAndSaveProgress(
+        manager,
+        progress,
+      );
+
+      return {
+        message: `Đã ghi nhận +${increment} ${task.unit}`,
+        task: this.serializeQuantTask(savedTask),
+        pointsDiff,
+        alreadyProcessed: false,
+        updatedProgress,
+      };
+    });
+  }
+
+  async completeMiniEvent(
+    userId: string,
+    taskId: string,
+    clientTimeStr?: string,
+    clientEventId?: string,
+  ) {
+    return this.dataSource.transaction(async (manager) => {
+      const task = await manager
+        .createQueryBuilder(DailyTask, 'task')
+        .setLock('pessimistic_write')
+        .where(
+          "task.id = :taskId AND task.userId = :userId AND task.taskType = 'MINI_EVENT'",
+          { taskId, userId },
+        )
+        .getOne();
+
+      if (!task) {
+        throw new NotFoundException('Không tìm thấy nhiệm vụ mini event');
+      }
+
+      if (clientEventId) {
+        const existingLog = await manager.findOne(TaskCheckLog, {
+          where: { clientEventId, userId },
+        });
+        if (existingLog) {
+          const updatedProgress = await this.computeProgressInTx(
+            manager,
+            userId,
+            task.taskDate,
+          );
+          return {
+            message: 'Mini event này đã được ghi nhận trước đó',
+            pointsAwarded: existingLog.pointsAwarded,
+            eventVaultPoints: updatedProgress.eventVaultPoints,
+            isVaultUnlocked: updatedProgress.isVaultUnlocked,
+            alreadyProcessed: true,
+            task: this.serializeTask(task, task.status, 0),
+            updatedProgress,
+          };
+        }
+      }
+
+      if (task.status === 'COMPLETED') {
+        throw new BadRequestException('Mini event này đã được hoàn thành');
+      }
+
+      const serverNow = new Date();
+      const isExpired =
+        task.status === 'MISSED' ||
+        (task.durationMinutes != null &&
+          serverNow.getTime() >
+            new Date(task.createdAt).getTime() + task.durationMinutes * 60 * 1000);
+
+      if (isExpired) {
+        throw new BadRequestException('Mini event đã hết thời gian thực hiện');
+      }
+
+      task.status = 'COMPLETED';
+      const savedTask = await manager.save(DailyTask, task);
+
+      const pointsAwarded = task.basePoints;
+      const clientTime = clientTimeStr ? new Date(clientTimeStr) : serverNow;
+
+      const log = manager.create(TaskCheckLog, {
+        taskId: task.id,
+        userId,
+        checkedAt: serverNow,
+        clientTime,
+        pointsAwarded,
+        checkType: 'MINI_EVENT',
+        clientEventId: clientEventId ?? null,
+      });
+      await manager.save(TaskCheckLog, log);
+
+      const progress = await this.lockOrCreateDailyProgress(
+        manager,
+        userId,
+        task.taskDate,
+      );
+      progress.eventVaultPoints += pointsAwarded;
+
+      const updatedProgress = await this.recomputeAndSaveProgress(
+        manager,
+        progress,
+      );
+
+      return {
+        message: `Hoàn thành mini event! +${pointsAwarded} điểm đã được cất vào Rương kho báu, sẽ nổ hũ sau khi check task Đi ngủ!`,
+        pointsAwarded,
+        eventVaultPoints: updatedProgress.eventVaultPoints,
+        isVaultUnlocked: updatedProgress.isVaultUnlocked,
+        alreadyProcessed: false,
+        task: this.serializeTask(savedTask, savedTask.status, 0),
+        updatedProgress,
+      };
+    });
+  }
+
+  private async loadTimeConfigs(manager: EntityManager) {
+    const configs = await manager.find(SystemConfig, {
+      where: { configKey: In(['day_boundary_time', 'default_timezone']) },
+    });
+    const map = new Map(configs.map((c) => [c.configKey, c.configValue]));
+    return {
+      dayBoundaryTime: map.get('day_boundary_time') || DEFAULT_DAY_BOUNDARY,
+      defaultTimezone: map.get('default_timezone') || DEFAULT_TIMEZONE,
+    };
+  }
+
+  private async lockOrCreateDailyProgress(
+    manager: EntityManager,
+    userId: string,
+    progressDate: string,
+  ): Promise<DailyProgress> {
+    await manager
+      .createQueryBuilder()
+      .insert()
+      .into(DailyProgress)
+      .values({
+        userId,
+        progressDate,
         mainTaskPoints: 0,
         quantitativePoints: 0,
         eventVaultPoints: 0,
         isVaultUnlocked: false,
         completionRate: 0,
-      });
-    }
+      })
+      .orIgnore()
+      .execute();
 
-    progress.mainTaskPoints += pointsAwarded;
-
-    // CHECK NỔ HŨ: If category is SLEEP, unlock the event vault!
-    let justUnlockedVault = false;
-    if (task.category === 'SLEEP' && !progress.isVaultUnlocked) {
-      progress.isVaultUnlocked = true;
-      justUnlockedVault = true;
-    }
-
-    await this.progressRepository.save(progress);
-
-    return {
-      message: inExactWindow
-        ? `Tuyệt vời! Bạn hoàn thành đúng khung giờ và nhận x2 điểm (+${pointsAwarded} điểm)!`
-        : `Bạn đã hoàn thành nhiệm vụ (+${pointsAwarded} điểm). Hãy cố gắng check đúng giờ hơn nhé!`,
-      pointsAwarded,
-      checkType,
-      isVaultUnlocked: progress.isVaultUnlocked,
-      justUnlockedVault,
-      vaultPointsReleased: justUnlockedVault ? progress.eventVaultPoints : 0,
-      task,
-    };
-  }
-
-  async incrementQuantitative(userId: string, taskId: string, customAmount?: number) {
-    const task = await this.quantTaskRepository.findOne({
-      where: { id: taskId, userId },
-    });
-
-    if (!task) {
-      throw new NotFoundException('Không tìm thấy nhiệm vụ định lượng');
-    }
-
-    const increment = customAmount && customAmount > 0 ? customAmount : task.stepIncrement;
-    task.currentValue += increment;
-
-    // Calculate points earned proportionally
-    const ratio = Math.min(1, task.currentValue / task.targetValue);
-    const newPointsEarned = Math.round(task.maxPoints * ratio);
-    const pointsDiff = newPointsEarned - task.pointsEarned;
-    task.pointsEarned = newPointsEarned;
-
-    await this.quantTaskRepository.save(task);
-
-    // Log the increment
-    const log = this.quantLogRepository.create({
-      quantitativeTaskId: task.id,
-      userId,
-      incrementValue: increment,
-      loggedAt: new Date(),
-    });
-    await this.quantLogRepository.save(log);
-
-    // Update progress
-    const today = task.taskDate;
-    let progress = await this.progressRepository.findOne({
-      where: { userId, progressDate: today },
-    });
-
-    if (progress && pointsDiff > 0) {
-      progress.quantitativePoints += pointsDiff;
-      await this.progressRepository.save(progress);
-    }
-
-    return {
-      message: `Đã ghi nhận +${increment} ${task.unit}`,
-      task: {
-        ...task,
-        percentage: Math.min(100, Math.round((task.currentValue / task.targetValue) * 100)),
-      },
-      pointsDiff,
-    };
-  }
-
-  async completeMiniEvent(userId: string, taskId: string) {
-    const task = await this.taskRepository.findOne({
-      where: { id: taskId, userId, taskType: 'MINI_EVENT' },
-    });
-
-    if (!task) {
-      throw new NotFoundException('Không tìm thấy nhiệm vụ mini event');
-    }
-
-    if (task.status === 'COMPLETED') {
-      throw new BadRequestException('Mini event này đã được hoàn thành');
-    }
-
-    if (task.status === 'MISSED') {
-      throw new BadRequestException('Mini event đã hết thời gian thực hiện');
-    }
-
-    task.status = 'COMPLETED';
-    await this.taskRepository.save(task);
-
-    const today = task.taskDate;
-    let progress = await this.progressRepository.findOne({
-      where: { userId, progressDate: today },
-    });
-
-    if (!progress) {
-      progress = this.progressRepository.create({
+    const locked = await manager
+      .createQueryBuilder(DailyProgress, 'progress')
+      .setLock('pessimistic_write')
+      .where('progress.userId = :userId AND progress.progressDate = :progressDate', {
         userId,
-        progressDate: today,
-        mainTaskPoints: 0,
-        quantitativePoints: 0,
-        eventVaultPoints: 0,
-        isVaultUnlocked: false,
-        completionRate: 0,
-      });
+        progressDate,
+      })
+      .getOne();
+
+    if (!locked) {
+      throw new NotFoundException('Không thể khởi tạo tiến độ ngày');
+    }
+    return locked;
+  }
+
+  private async recomputeAndSaveProgress(
+    manager: EntityManager,
+    progress: DailyProgress,
+  ): Promise<ProgressSummary> {
+    const [mainTasks, quantTasks] = await Promise.all([
+      manager.find(DailyTask, {
+        where: { userId: progress.userId, taskDate: progress.progressDate, taskType: 'MAIN' },
+      }),
+      manager.find(QuantitativeTask, {
+        where: { userId: progress.userId, taskDate: progress.progressDate },
+      }),
+    ]);
+
+    const summary = this.computeProgressSummary(progress, mainTasks, quantTasks);
+    progress.completionRate = summary.completionRate;
+    await manager.save(DailyProgress, progress);
+    return summary;
+  }
+
+  private async computeProgressInTx(
+    manager: EntityManager,
+    userId: string,
+    targetDate: string,
+  ): Promise<ProgressSummary> {
+    const [progress, mainTasks, quantTasks] = await Promise.all([
+      manager.findOne(DailyProgress, {
+        where: { userId, progressDate: targetDate },
+      }),
+      manager.find(DailyTask, {
+        where: { userId, taskDate: targetDate, taskType: 'MAIN' },
+      }),
+      manager.find(QuantitativeTask, {
+        where: { userId, taskDate: targetDate },
+      }),
+    ]);
+
+    return this.computeProgressSummary(progress, mainTasks, quantTasks);
+  }
+
+  private computeProgressSummary(
+    progress: DailyProgress | null,
+    mainTasks: DailyTask[],
+    quantitativeTasks: QuantitativeTask[],
+  ): ProgressSummary {
+    const mainTaskPoints = progress?.mainTaskPoints ?? 0;
+    const quantitativePoints = progress?.quantitativePoints ?? 0;
+    const eventVaultPoints = progress?.eventVaultPoints ?? 0;
+    const isVaultUnlocked = progress?.isVaultUnlocked ?? false;
+
+    const maxMainPoints = mainTasks.reduce(
+      (sum, t) => sum + t.basePoints * 2,
+      0,
+    );
+    const maxQuantPoints = quantitativeTasks.reduce(
+      (sum, q) => sum + q.maxPoints,
+      0,
+    );
+    const totalMaxPoints = maxMainPoints + maxQuantPoints;
+
+    let totalPointsEarned = mainTaskPoints + quantitativePoints;
+    if (isVaultUnlocked) {
+      totalPointsEarned += eventVaultPoints;
     }
 
-    // Points go into event_vault_points (Rương kho báu / Lì xì)
-    const pointsAwarded = task.basePoints;
-    progress.eventVaultPoints += pointsAwarded;
-    await this.progressRepository.save(progress);
+    const completionRate =
+      totalMaxPoints > 0
+        ? parseFloat(((totalPointsEarned / totalMaxPoints) * 100).toFixed(1))
+        : 0;
 
     return {
-      message: `Hoàn thành mini event! +${pointsAwarded} điểm đã được cất vào Rương kho báu, sẽ nổ hũ sau khi check task Đi ngủ!`,
-      pointsAwarded,
-      eventVaultPoints: progress.eventVaultPoints,
-      isVaultUnlocked: progress.isVaultUnlocked,
-      task,
+      mainTaskPoints,
+      quantitativePoints,
+      eventVaultPoints,
+      isVaultUnlocked,
+      completionRate,
+      totalPointsEarned,
+      totalMaxPoints,
     };
   }
 
-  private evaluateTimeWindow(task: DailyTask, currentTimeStr: string) {
-    const startMins = this.toMinutes(task.startTime);
-    const endMins = this.toMinutes(task.endTime);
-    const currentMins = this.toMinutes(currentTimeStr);
-    const buffer = task.bufferMinutes || 30;
-
-    const inExactWindow = currentMins >= startMins && currentMins <= endMins;
-    const inBufferWindow =
-      (currentMins >= startMins - buffer && currentMins < startMins) ||
-      (currentMins > endMins && currentMins <= endMins + buffer);
-
-    const isTooEarly = currentMins < startMins - buffer;
-    const isTooLate = currentMins > endMins + buffer;
-
-    let status = 'UPCOMING';
-    if (inExactWindow) {
-      status = 'ONGOING';
-    } else if (isTooLate) {
-      status = 'MISSED';
-    }
-
-    return { inExactWindow, inBufferWindow, isTooEarly, isTooLate, status };
+  private serializeTask(
+    task: DailyTask,
+    overrideStatus?: string,
+    remainingSeconds?: number,
+  ) {
+    return {
+      id: task.id,
+      userId: task.userId,
+      taskDate: task.taskDate,
+      title: task.title,
+      category: task.category,
+      taskType: task.taskType,
+      startTime: task.startTime,
+      endTime: task.endTime,
+      durationMinutes: task.durationMinutes ?? null,
+      bufferMinutes: task.bufferMinutes,
+      basePoints: task.basePoints,
+      status: overrideStatus ?? task.status,
+      metadata: task.metadata,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+      ...(remainingSeconds !== undefined ? { remainingSeconds } : {}),
+    };
   }
 
-  private toMinutes(timeStr: string): number {
-    const [h, m] = timeStr.split(':').map(Number);
-    return h * 60 + m;
+  private serializeQuantTask(q: QuantitativeTask) {
+    return {
+      id: q.id,
+      userId: q.userId,
+      taskDate: q.taskDate,
+      metricType: q.metricType,
+      currentValue: q.currentValue,
+      targetValue: q.targetValue,
+      unit: q.unit,
+      stepIncrement: q.stepIncrement,
+      maxPoints: q.maxPoints,
+      pointsEarned: q.pointsEarned,
+      createdAt: q.createdAt,
+      updatedAt: q.updatedAt,
+      percentage:
+        q.targetValue > 0
+          ? Math.min(100, Math.round((q.currentValue / q.targetValue) * 100))
+          : 0,
+    };
   }
 
-  private async getRandomMessage(userId: string, now: Date) {
-    const hour = now.getHours();
-    const min = now.getMinutes();
-    const currentMins = hour * 60 + min;
-    const currentTimeStr = `${hour.toString().padStart(2, '0')}:${min.toString().padStart(2, '0')}`;
+  private async getRandomMessage(
+    clock: ZonedClock,
+    profile: UserProfile | null,
+    dayBoundaryTime: string,
+  ) {
+    const { slot, greeting } = resolveScheduleSlot(
+      clock.timeStr,
+      profile,
+      dayBoundaryTime,
+    );
 
-    let slot = 'ALL';
-    let greeting = 'Chào bạn!';
-
-    // 1. Check user schedule context (work hours & post-bedtime)
-    const profile = await this.profileRepository.findOne({ where: { userId } });
-    if (profile) {
-      const workStartMins = profile.workStartTime ? this.toMinutes(profile.workStartTime) : null;
-      const workEndMins = profile.workEndTime ? this.toMinutes(profile.workEndTime) : null;
-      const sleepMins = profile.sleepTime ? this.toMinutes(profile.sleepTime) : null;
-      const wakeMins = profile.wakeTime ? this.toMinutes(profile.wakeTime) : null;
-
-      // Check post-bedtime: from sleepTime until wakeTime
-      let isPostSleep = false;
-      if (sleepMins !== null && wakeMins !== null) {
-        if (sleepMins > wakeMins) {
-          isPostSleep = currentMins >= sleepMins || currentMins < wakeMins;
-        } else {
-          isPostSleep = currentMins >= sleepMins && currentMins < wakeMins;
-        }
-      } else if (sleepMins !== null) {
-        isPostSleep = currentMins >= sleepMins;
-      }
-
-      // Check working/study hours
-      let isWorking = false;
-      if (workStartMins !== null && workEndMins !== null) {
-        if (workStartMins <= workEndMins) {
-          isWorking = currentMins >= workStartMins && currentMins <= workEndMins;
-        } else {
-          isWorking = currentMins >= workStartMins || currentMins <= workEndMins;
-        }
-      }
-
-      // Priority: Post-bedtime > Working
-      if (isPostSleep) {
-        slot = 'POST_SLEEP';
-        greeting = 'Đã khuya rồi đấy!';
-      } else if (isWorking) {
-        slot = 'WORKING';
-        greeting = 'Tập trung làm việc nhé!';
-      }
-    }
-
-    // 2. Fallback to time-of-day if not in a schedule-specific slot
-    if (slot === 'ALL') {
-      if (hour >= 5 && hour < 11.5) {
-        slot = 'MORNING';
-        greeting = 'Chào buổi sáng!';
-      } else if (hour >= 11.5 && hour < 18) {
-        slot = 'AFTERNOON';
-        greeting = 'Chào buổi chiều!';
-      } else {
-        slot = 'EVENING';
-        greeting = 'Chào buổi tối!';
-      }
-    }
+    const lookupSlots =
+      slot === 'EARLY_MORNING' ? ['EARLY_MORNING', 'MORNING', 'ALL'] : [slot, 'ALL'];
 
     const messages = await this.messageRepository.find({
-      where: [{ timeSlot: slot, isActive: true }, { timeSlot: 'ALL', isActive: true }],
+      where: lookupSlots.map((timeSlot) => ({ timeSlot, isActive: true })),
     });
 
     if (messages.length === 0) {
       return {
         greeting,
-        content: `Bây giờ đã là ${currentTimeStr}, chúc bạn luôn duy trì lối sống lành mạnh!`,
+        content: `Bây giờ đã là ${clock.timeStr}, chúc bạn luôn duy trì lối sống lành mạnh!`,
+        timeSlot: slot,
       };
     }
 
     const random = messages[Math.floor(Math.random() * messages.length)];
-    const formattedContent = random.content.replace(/\{time\}|\{currentTime\}/g, currentTimeStr);
+    const formattedContent = random.content.replace(
+      /\{time\}|\{currentTime\}/g,
+      clock.timeStr,
+    );
 
     return {
       greeting,

@@ -31,6 +31,9 @@ export class QuantitativeLog {
   @Column({ type: 'int', name: 'increment_value' })
   incrementValue: number;
 
-  @CreateDateColumn({ name: 'logged_at' })
+  @Column({ type: 'varchar', length: 64, name: 'client_event_id', nullable: true, unique: true })
+  clientEventId?: string | null;
+
+  @CreateDateColumn({ type: 'timestamptz', name: 'logged_at' })
   loggedAt: Date;
 }

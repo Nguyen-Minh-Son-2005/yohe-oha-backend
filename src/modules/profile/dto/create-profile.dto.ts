@@ -2,17 +2,24 @@ import {
   IsInt,
   IsNumber,
   IsString,
+  IsOptional,
   Min,
   Max,
+  MaxLength,
   Matches,
   IsIn,
 } from 'class-validator';
 
 export class CreateProfileDto {
+  @IsOptional()
+  @IsString()
+  birthDate?: string; // YYYY-MM-DD
+
+  @IsOptional()
   @IsInt({ message: 'Tuổi phải là số nguyên' })
   @Min(10, { message: 'Tuổi tối thiểu là 10' })
   @Max(120, { message: 'Tuổi tối đa là 120' })
-  age: number;
+  age?: number;
 
   @IsString()
   @IsIn(['MALE', 'FEMALE', 'OTHER'], { message: 'Giới tính không hợp lệ' })
@@ -46,15 +53,22 @@ export class CreateProfileDto {
   })
   sleepTime: string;
 
+  @IsOptional()
   @IsString()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^$|^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
     message: 'Giờ bắt đầu làm việc phải có định dạng HH:mm',
   })
-  workStartTime: string;
+  workStartTime?: string;
 
+  @IsOptional()
   @IsString()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^$|^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
     message: 'Giờ tan ca phải có định dạng HH:mm',
   })
-  workEndTime: string;
+  workEndTime?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timezone?: string;
 }

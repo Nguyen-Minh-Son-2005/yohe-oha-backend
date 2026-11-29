@@ -28,15 +28,18 @@ export class TaskCheckLog {
   @JoinColumn({ name: 'user_id' })
   user: User;
 
-  @CreateDateColumn({ name: 'checked_at' })
+  @CreateDateColumn({ type: 'timestamptz', name: 'checked_at' })
   checkedAt: Date;
 
-  @Column({ type: 'timestamp', name: 'client_time' })
+  @Column({ type: 'timestamptz', name: 'client_time' })
   clientTime: Date;
 
   @Column({ type: 'int', name: 'points_awarded' })
   pointsAwarded: number;
 
   @Column({ type: 'varchar', length: 30, name: 'check_type' })
-  checkType: string; // EXACT_WINDOW, BUFFER_WINDOW
+  checkType: string; // EXACT_WINDOW, BUFFER_WINDOW, MINI_EVENT
+
+  @Column({ type: 'varchar', length: 64, name: 'client_event_id', nullable: true, unique: true })
+  clientEventId?: string | null;
 }

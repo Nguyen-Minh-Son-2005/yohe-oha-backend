@@ -8,6 +8,7 @@ import { DailyProgress } from '../../entities/daily-progress.entity';
 import { SystemMessage } from '../../entities/system-message.entity';
 import { SystemConfig } from '../../entities/system-config.entity';
 import { UserProfile } from '../../entities/user-profile.entity';
+import { TaskInitModule } from '../task-init/task-init.module';
 import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
 
@@ -23,6 +24,7 @@ import { DashboardController } from './dashboard.controller';
       SystemConfig,
       UserProfile,
     ]),
+    TaskInitModule,
   ],
   controllers: [DashboardController],
   providers: [DashboardService],

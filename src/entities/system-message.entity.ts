@@ -22,6 +22,6 @@ export class SystemMessage {
   @Column({ type: 'boolean', name: 'is_active', default: true })
   isActive: boolean;
 
-  @CreateDateColumn({ name: 'created_at' })
+  @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;
 }

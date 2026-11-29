@@ -29,10 +29,10 @@ export class User {
   @Column({ type: 'varchar', length: 20, default: 'USER' })
   role: string;
 
-  @CreateDateColumn({ name: 'created_at' })
+  @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;
 
-  @UpdateDateColumn({ name: 'updated_at' })
+  @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt: Date;
 
   @OneToOne(() => UserProfile, (profile) => profile.user)

@@ -11,6 +11,6 @@ export class SystemConfig {
   @Column({ type: 'text', nullable: true })
   description: string;
 
-  @UpdateDateColumn({ name: 'updated_at' })
+  @UpdateDateColumn({ type: 'timestamptz', name: 'updated_at' })
   updatedAt: Date;
 }
