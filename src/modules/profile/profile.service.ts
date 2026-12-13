@@ -20,10 +20,14 @@ import {
 } from '../../common/time.utils';
 import { HealthMode } from '../../common/domain.enums';
 import {
+  calculateCalorieSplit,
   calculateHealthMetrics,
   classifyBmiAsia,
+  recommendHealthMode,
   resolveAgeFromProfileInput,
+  resolveEffectiveHealthMode,
 } from '../../domain/health-metrics.calculator';
+import { normalizeUserPreferences } from '../../domain/schedule.planner';
 
 @Injectable()
 export class ProfileService {
@@ -62,14 +66,6 @@ export class ProfileService {
     }
     const age = ageResult.age;
 
-    const metrics = calculateHealthMetrics({
-      age,
-      gender: dto.gender,
-      heightCm: dto.heightCm,
-      weightKg: dto.weightKg,
-      activityLevel: dto.activityLevel,
-    });
-
     const savedProfile = await this.dataSource.transaction(async (manager) => {
       let profile = await manager.findOne(UserProfile, { where: { userId } });
       const isInitialOnboarding = !profile;
@@ -77,6 +73,29 @@ export class ProfileService {
       if (!profile) {
         profile = manager.create(UserProfile, { userId });
       }
+
+      const mergedPrefs = normalizeUserPreferences(
+        Object.assign({}, profile.preferences, dto.preferences),
+      );
+
+      const requestedMode =
+        dto.healthMode ??
+        (isInitialOnboarding || !profile.healthMode
+          ? HealthMode.HEALTHY_NEUTRAL
+          : profile.healthMode);
+
+      const metrics = calculateHealthMetrics({
+        age,
+        gender: dto.gender,
+        heightCm: dto.heightCm,
+        weightKg: dto.weightKg,
+        activityLevel: dto.activityLevel,
+        healthMode:
+          dto.healthMode !== undefined || mergedPrefs.hasChronicCondition
+            ? requestedMode
+            : undefined,
+        hasChronicCondition: mergedPrefs.hasChronicCondition,
+      });
 
       profile.birthDate = dto.birthDate || profile.birthDate;
       profile.age = age;
@@ -96,9 +115,14 @@ export class ProfileService {
       profile.targetWaterMl = metrics.targetWaterMl;
       profile.targetSteps = metrics.targetSteps;
       profile.timezone = userTimezone;
-      if (isInitialOnboarding || !profile.healthMode) {
-        profile.healthMode = HealthMode.HEALTHY_NEUTRAL;
-      }
+      profile.preferences = Object.assign(
+        {},
+        profile.preferences,
+        mergedPrefs,
+      );
+      profile.healthMode = mergedPrefs.hasChronicCondition
+        ? HealthMode.HEALTHY_NEUTRAL
+        : (requestedMode as HealthMode);
 
       const persisted = await manager.save(UserProfile, profile);
 
@@ -148,6 +172,13 @@ export class ProfileService {
   }
 
   private toProfileResponse(profile: UserProfile) {
+    const normalizedPrefs = normalizeUserPreferences(profile.preferences);
+    const safety = resolveEffectiveHealthMode(
+      profile.healthMode,
+      normalizedPrefs.hasChronicCondition,
+    );
+    const resolvedCalories = profile.targetCalories ?? profile.tdee ?? 2000;
+
     return {
       id: profile.id,
       userId: profile.userId,
@@ -158,6 +189,8 @@ export class ProfileService {
       weightKg: profile.weightKg,
       activityLevel: profile.activityLevel,
       healthMode: profile.healthMode,
+      recommendedHealthMode: recommendHealthMode(profile.bmi),
+      medicalWarning: safety.medicalWarning,
       wakeTime: profile.wakeTime,
       sleepTime: profile.sleepTime,
       workStartTime: profile.workStartTime,
@@ -165,12 +198,16 @@ export class ProfileService {
       bmi: profile.bmi,
       bmiCategory: profile.bmiCategory ?? null,
       targetCalories: profile.targetCalories ?? null,
+      calorieSplit: calculateCalorieSplit(
+        resolvedCalories,
+        safety.effectiveHealthMode,
+      ),
       bmr: profile.bmr,
       tdee: profile.tdee,
       targetWaterMl: profile.targetWaterMl,
       targetSteps: profile.targetSteps,
       timezone: profile.timezone,
-      preferences: profile.preferences,
+      preferences: Object.assign({}, profile.preferences, normalizedPrefs),
       createdAt: profile.createdAt,
       updatedAt: profile.updatedAt,
       bmiClassification: classifyBmiAsia(profile.bmi),

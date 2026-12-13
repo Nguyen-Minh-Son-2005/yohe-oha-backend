@@ -24,9 +24,14 @@ import {
 import {
   SerializedTaskDto,
   TodayDashboardResponseDto,
+  WeeklyPlanResponseDto,
   serializeQuantTask,
   serializeTask,
 } from './dto/dashboard-response.dto';
+import {
+  planDailyTasks,
+  planWeekSchedule,
+} from '../../domain/schedule.planner';
 import { MotivationalMessageService } from './services/motivational-message.service';
 import { ProgressService } from './services/progress.service';
 
@@ -159,6 +164,22 @@ export class DashboardService {
       quantitativeTasks,
     );
 
+    const scheduleMeta = profile
+      ? planDailyTasks({
+          wakeTime: profile.wakeTime,
+          sleepTime: profile.sleepTime,
+          workStartTime: profile.workStartTime,
+          workEndTime: profile.workEndTime,
+          targetDate: effectiveDate,
+          healthMode: profile.healthMode,
+          targetCalories: profile.targetCalories,
+          preferences: profile.preferences,
+          currentTimeStr: clock.timeStr,
+          dayBoundaryTime,
+          applyMidDayRule: false,
+        })
+      : null;
+
     return {
       date: effectiveDate,
       currentTime: clock.timeStr,
@@ -169,6 +190,41 @@ export class DashboardService {
       quantitativeTasks: quantitativeTasks.map((q) => serializeQuantTask(q)),
       mainTasks,
       miniEvents,
+      scheduleWarnings: scheduleMeta?.warnings ?? [],
+      isWeekendSchedule: scheduleMeta?.isWeekendSchedule ?? false,
     };
+  }
+
+  async getWeeklyPlan(userId: string): Promise<WeeklyPlanResponseDto> {
+    const now = new Date();
+    const [profile, timeConfigs] = await Promise.all([
+      getOrSetCache(
+        this.cacheManager,
+        CACHE_KEYS.profileByUser(userId),
+        CACHE_TTL_MS.PROFILE,
+        () => this.profileRepository.findOne({ where: { userId } }),
+      ),
+      loadCachedTimeConfigs(this.configRepository.manager, this.cacheManager),
+    ]);
+    const { dayBoundaryTime, defaultTimezone } = timeConfigs;
+    const userTimezone = profile?.timezone || defaultTimezone;
+    const clock = getZonedClock(now, userTimezone);
+    const effectiveDate = getEffectiveDate(now, userTimezone, dayBoundaryTime);
+
+    return planWeekSchedule(
+      {
+        wakeTime: profile?.wakeTime,
+        sleepTime: profile?.sleepTime,
+        workStartTime: profile?.workStartTime,
+        workEndTime: profile?.workEndTime,
+        healthMode: profile?.healthMode,
+        targetCalories: profile?.targetCalories,
+        preferences: profile?.preferences,
+        currentTimeStr: clock.timeStr,
+        dayBoundaryTime,
+        applyMidDayRule: false,
+      },
+      effectiveDate,
+    );
   }
 }

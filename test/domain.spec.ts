@@ -1,7 +1,9 @@
 import {
   ActivityLevel,
   BmiCategory,
+  DEFAULT_WORK_DAYS,
   Gender,
+  HealthMode,
   QuantitativeMetricType,
   TaskCategory,
   TaskType,
@@ -9,14 +11,20 @@ import {
 import {
   calculateHealthMetrics,
   classifyBmiAsia,
+  recommendHealthMode,
   resolveAgeFromProfileInput,
 } from '../src/domain/health-metrics.calculator';
 import {
+  DailyPlanInput,
+  DailyPlanResult,
   calculateQuantitativePoints,
   computeSleepWindow,
+  getIsoWeekdayFromDateStr,
   planDailyTasks,
   planQuantitativeTasks,
+  planWeekSchedule,
 } from '../src/domain/schedule.planner';
+import { normalizeMinutesForDayBoundary } from '../src/common/time.utils';
 import { resolveCheckTimePolicy } from '../src/domain/check-time-policy';
 
 describe('Pure Domain Layer (HealthMetricsCalculator & SchedulePlanner)', () => {
@@ -56,17 +64,18 @@ describe('Pure Domain Layer (HealthMetricsCalculator & SchedulePlanner)', () => 
   });
 
   it('planDailyTasks should apply mid-day rule while preserving MINI_EVENT and dynamic SLEEP window', () => {
-    const tasks = planDailyTasks({
+    const plan = planDailyTasks({
       sleepTime: '00:30',
       currentTimeStr: '15:00',
       dayBoundaryTime: '04:30',
       applyMidDayRule: true,
     });
+    const tasks = plan.tasks;
 
     const titles = tasks.map((t) => t.title);
     expect(titles).not.toContain('Bữa sáng lành mạnh');
     expect(titles).not.toContain('Bữa trưa dinh dưỡng');
-    expect(titles).toContain('Bữa tối thanh nhẹ');
+    expect(titles.some((t) => t.includes('Bữa tối'))).toBe(true);
     expect(titles).toContain('Chuẩn bị ngủ & Thả lỏng');
     expect(tasks.some((t) => t.taskType === TaskType.MINI_EVENT)).toBe(true);
 
@@ -121,5 +130,401 @@ describe('Pure Domain Layer (HealthMetricsCalculator & SchedulePlanner)', () => 
     expect(futureSpoof.isClockSkewed).toBe(true);
     expect(futureSpoof.evaluationTime).toBe(serverNow);
     expect(futureSpoof.allowDoublePoints).toBe(false);
+  });
+});
+
+function assertHardScheduleInvariants(
+  plan: DailyPlanResult,
+  input: DailyPlanInput,
+) {
+  const boundary = input.dayBoundaryTime ?? '04:30';
+  const norm = (t: string) => normalizeMinutesForDayBoundary(t, boundary);
+  const wakeNorm = norm(input.wakeTime || '06:30');
+  const sleepNorm = norm(input.sleepTime || '22:30');
+
+  const mainNonSleep = plan.tasks.filter(
+    (t) => t.taskType === TaskType.MAIN && t.category !== TaskCategory.SLEEP,
+  );
+  const meals = mainNonSleep.filter(
+    (t) => t.category === TaskCategory.MEAL && t.metadata.isRequired,
+  );
+  const exercises = mainNonSleep.filter(
+    (t) => t.category === TaskCategory.EXERCISE,
+  );
+
+  // 1. Chronological order & zero overlap among MAIN tasks
+  for (let i = 0; i < mainNonSleep.length; i++) {
+    const task = mainNonSleep[i];
+    const start = norm(task.startTime);
+    const end = norm(task.endTime);
+
+    expect(start).toBeGreaterThanOrEqual(wakeNorm);
+    expect(end).toBeLessThanOrEqual(sleepNorm);
+    expect(end).toBeGreaterThan(start);
+
+    if (i > 0) {
+      const prevEnd = norm(mainNonSleep[i - 1].endTime);
+      expect(start).toBeGreaterThanOrEqual(prevEnd);
+    }
+  }
+
+  // 2. Exercise invariants: outside work hours, >=60m after main meals, <= sleep - 90m
+  const workDays =
+    input.workDays ??
+    (input.preferences?.workDays as number[] | undefined) ??
+    DEFAULT_WORK_DAYS;
+  const isoDay = input.dayOfWeek ?? getIsoWeekdayFromDateStr(input.targetDate);
+  const isWorkDay =
+    Boolean(input.workStartTime && input.workEndTime) &&
+    workDays.includes(isoDay);
+  const workStart = isWorkDay ? norm(input.workStartTime!) : 0;
+  const workEnd = isWorkDay ? norm(input.workEndTime!) : 0;
+
+  for (const ex of exercises) {
+    const exStart = norm(ex.startTime);
+    const exEnd = norm(ex.endTime);
+
+    expect(exEnd).toBeLessThanOrEqual(sleepNorm - 90);
+    if (isWorkDay) {
+      expect(exEnd <= workStart || exStart >= workEnd).toBe(true);
+    }
+    for (const meal of meals) {
+      const mStart = norm(meal.startTime);
+      const mEnd = norm(meal.endTime);
+      expect(exEnd <= mStart || exStart >= mEnd + 60).toBe(true);
+    }
+  }
+}
+
+describe('Chặng 1 — Personalized Schedule Planner Personas (13 scenarios)', () => {
+  it('Persona 1: Nhân viên văn phòng chuẩn (T2-T7, HEALTHY_NEUTRAL)', () => {
+    const metrics = calculateHealthMetrics({
+      age: 26,
+      gender: Gender.MALE,
+      heightCm: 172,
+      weightKg: 64,
+      activityLevel: ActivityLevel.LIGHT,
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+    });
+    expect(metrics.bmiCategory).toBe(BmiCategory.NORMAL);
+    expect(metrics.recommendedHealthMode).toBe(HealthMode.HEALTHY_NEUTRAL);
+
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      workStartTime: '08:30',
+      workEndTime: '17:30',
+      targetDate: '2026-12-14', // Monday (1)
+      healthMode: metrics.effectiveHealthMode,
+      targetCalories: metrics.targetCalories,
+      currentTimeStr: '06:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.isWeekendSchedule).toBe(false);
+    expect(plan.tasks.some((t) => t.category === TaskCategory.EXERCISE)).toBe(true);
+    expect(plan.tasks.some((t) => t.category === TaskCategory.REST)).toBe(true);
+  });
+
+  it('Persona 2: Người thừa cân muốn giảm cân (WEIGHT_LOSS, BMR safety floor)', () => {
+    const metrics = calculateHealthMetrics({
+      age: 32,
+      gender: Gender.FEMALE,
+      heightCm: 158,
+      weightKg: 68,
+      activityLevel: ActivityLevel.SEDENTARY,
+      healthMode: HealthMode.WEIGHT_LOSS,
+    });
+    expect(recommendHealthMode(metrics.bmi)).toBe(HealthMode.WEIGHT_LOSS);
+    expect(metrics.targetCalories).toBeGreaterThanOrEqual(metrics.bmr);
+    expect(metrics.targetCalories).toBeLessThanOrEqual(metrics.tdee);
+
+    const input: DailyPlanInput = {
+      wakeTime: '06:00',
+      sleepTime: '22:30',
+      workStartTime: '08:00',
+      workEndTime: '17:00',
+      targetDate: '2026-12-15',
+      healthMode: HealthMode.WEIGHT_LOSS,
+      targetCalories: metrics.targetCalories,
+      currentTimeStr: '06:00',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    const dinner = plan.tasks.find((t) => t.title.includes('Bữa tối'));
+    expect(dinner?.title).toContain('thanh nhẹ');
+    expect(dinner?.metadata.caloriesHint).toBe(metrics.calorieSplit.dinner);
+  });
+
+  it('Persona 3: Người gầy (BMI < 18.5 -> gợi ý WEIGHT_GAIN, dư calo)', () => {
+    const metrics = calculateHealthMetrics({
+      age: 21,
+      gender: Gender.MALE,
+      heightCm: 175,
+      weightKg: 52,
+      activityLevel: ActivityLevel.MODERATE,
+      healthMode: HealthMode.WEIGHT_GAIN,
+    });
+    expect(metrics.recommendedHealthMode).toBe(HealthMode.WEIGHT_GAIN);
+    expect(metrics.targetCalories).toBe(metrics.tdee + 350);
+
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      workStartTime: '08:00',
+      workEndTime: '17:00',
+      targetDate: '2026-12-16',
+      healthMode: HealthMode.WEIGHT_GAIN,
+      targetCalories: metrics.targetCalories,
+      currentTimeStr: '06:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.calorieSplit.breakfast + plan.calorieSplit.lunch + plan.calorieSplit.dinner).toBe(
+      metrics.targetCalories,
+    );
+  });
+
+  it('Persona 4: Người tập Gym (GYM, có bữa phụ protein & tập cách ăn >=60p)', () => {
+    const metrics = calculateHealthMetrics({
+      age: 25,
+      gender: Gender.MALE,
+      heightCm: 176,
+      weightKg: 70,
+      activityLevel: ActivityLevel.MODERATE,
+      healthMode: HealthMode.GYM,
+    });
+    expect(metrics.targetCalories).toBe(metrics.tdee + 200);
+    expect(metrics.calorieSplit.snack).toBeGreaterThan(0);
+
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '23:30',
+      workStartTime: '08:30',
+      workEndTime: '17:30',
+      targetDate: '2026-12-17',
+      healthMode: HealthMode.GYM,
+      targetCalories: metrics.targetCalories,
+      currentTimeStr: '06:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    const gymTask = plan.tasks.find((t) => t.category === TaskCategory.EXERCISE);
+    const snackTask = plan.tasks.find((t) => t.title.includes('Bữa phụ'));
+    expect(gymTask?.title).toContain('Gym');
+    expect(snackTask).toBeDefined();
+    expect(snackTask?.metadata.isRequired).toBe(false);
+  });
+
+  it('Persona 5: Sinh viên dậy muộn 09:00, ngủ khuya 01:30 qua 00:00', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '09:00',
+      sleepTime: '01:30',
+      workStartTime: '13:00',
+      workEndTime: '18:00',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+      targetCalories: 2100,
+      currentTimeStr: '09:00',
+      dayBoundaryTime: '04:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    const sleep = plan.tasks.find((t) => t.category === TaskCategory.SLEEP);
+    expect(sleep?.startTime).toBe('01:30');
+    expect(sleep?.endTime).toBe('02:30');
+  });
+
+  it('Persona 6: Ca làm chiều tối 13:00-21:00 -> ăn trưa trước ca & tập buổi sáng', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '07:00',
+      sleepTime: '23:30',
+      workStartTime: '13:00',
+      workEndTime: '21:00',
+      targetDate: '2026-12-15',
+      healthMode: HealthMode.WEIGHT_LOSS,
+      targetCalories: 1700,
+      currentTimeStr: '07:00',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    const ex = plan.tasks.find((t) => t.category === TaskCategory.EXERCISE);
+    const lunch = plan.tasks.find((t) => t.title.includes('Bữa trưa'));
+    expect(ex).toBeDefined();
+    expect(ex!.endTime <= '13:00').toBe(true);
+    expect(lunch!.endTime <= '13:00').toBe(true);
+  });
+
+  it('Persona 7: Ngày Chủ nhật -> bỏ block giờ làm, lịch vận động ngoài trời cuối tuần', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '07:00',
+      sleepTime: '23:00',
+      workStartTime: '08:00',
+      workEndTime: '17:30',
+      targetDate: '2026-12-13', // Sunday (7)
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+      targetCalories: 2000,
+      currentTimeStr: '07:00',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.isWeekendSchedule).toBe(true);
+    const ex = plan.tasks.find((t) => t.category === TaskCategory.EXERCISE);
+    expect(ex?.title).toContain('cuối tuần');
+    expect(ex?.metadata.isWeekendSchedule).toBe(true);
+  });
+
+  it('Persona 8: Bệnh lý nền mãn tính -> khóa an toàn về HEALTHY_NEUTRAL + medicalWarning', () => {
+    const metrics = calculateHealthMetrics({
+      age: 48,
+      gender: Gender.MALE,
+      heightCm: 168,
+      weightKg: 76,
+      activityLevel: ActivityLevel.LIGHT,
+      healthMode: HealthMode.WEIGHT_LOSS,
+      hasChronicCondition: true,
+    });
+    expect(metrics.effectiveHealthMode).toBe(HealthMode.HEALTHY_NEUTRAL);
+    expect(metrics.targetCalories).toBe(metrics.tdee);
+    expect(metrics.medicalWarning).toContain('bác sĩ');
+
+    const input: DailyPlanInput = {
+      wakeTime: '06:00',
+      sleepTime: '22:00',
+      workStartTime: '08:00',
+      workEndTime: '17:00',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.GYM,
+      targetCalories: metrics.targetCalories,
+      preferences: { hasChronicCondition: true },
+      currentTimeStr: '06:00',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.effectiveHealthMode).toBe(HealthMode.HEALTHY_NEUTRAL);
+    expect(plan.warnings.some((w) => w.includes('bác sĩ'))).toBe(true);
+  });
+
+  it('Persona 9: Ăn chay + không tự nấu + dị ứng hải sản + ngân sách 150k', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      workStartTime: '08:30',
+      workEndTime: '17:30',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+      targetCalories: 1900,
+      preferences: {
+        isVegetarian: true,
+        canCook: false,
+        allergies: ['hải sản', 'đậu phộng'],
+        dailyBudgetVnd: 150000,
+      },
+      currentTimeStr: '06:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    const lunch = plan.tasks.find((t) => t.title.includes('Bữa trưa'));
+    expect(lunch?.metadata.tip).toContain('đạm chay');
+    expect(lunch?.metadata.tip).toContain('ăn ngoài');
+    expect(lunch?.metadata.tip).toContain('hải sản');
+    expect(lunch?.metadata.tip).toContain('60.000đ');
+  });
+
+  it('Persona 10: Mid-day onboarding lúc 15:00 giữ slot tương lai và MINI_EVENT', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      workStartTime: '08:00',
+      workEndTime: '17:00',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+      targetCalories: 2000,
+      currentTimeStr: '15:00',
+      applyMidDayRule: true,
+    };
+    const plan = planDailyTasks(input);
+    expect(plan.tasks.some((t) => t.title.includes('Bữa sáng'))).toBe(false);
+    expect(plan.tasks.some((t) => t.title.includes('Bữa trưa'))).toBe(false);
+    expect(plan.tasks.some((t) => t.title.includes('Bữa tối'))).toBe(true);
+    expect(plan.tasks.some((t) => t.taskType === TaskType.MINI_EVENT)).toBe(true);
+  });
+
+  it('Persona 11: Lịch quá kín 07:00-22:00, ngủ 23:30 -> giữ bất biến cứng & phát warnings', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '06:00',
+      sleepTime: '23:30',
+      workStartTime: '07:00',
+      workEndTime: '22:00',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.GYM,
+      targetCalories: 2400,
+      currentTimeStr: '06:00',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.isFeasible).toBe(false);
+    expect(plan.warnings.length).toBeGreaterThanOrEqual(1);
+    expect(
+      plan.tasks.some(
+        (t) =>
+          t.taskType === TaskType.MAIN &&
+          t.category === TaskCategory.EXERCISE,
+      ),
+    ).toBe(false);
+  });
+
+  it('Persona 12: Người tắt nghỉ trưa (skipLunchNap = true) -> không tạo REST', () => {
+    const input: DailyPlanInput = {
+      wakeTime: '06:30',
+      sleepTime: '22:30',
+      workStartTime: '08:00',
+      workEndTime: '17:00',
+      targetDate: '2026-12-14',
+      healthMode: HealthMode.HEALTHY_NEUTRAL,
+      preferences: { skipLunchNap: true },
+      currentTimeStr: '06:30',
+      applyMidDayRule: false,
+    };
+    const plan = planDailyTasks(input);
+    assertHardScheduleInvariants(plan, input);
+    expect(plan.tasks.some((t) => t.category === TaskCategory.REST)).toBe(false);
+  });
+
+  it('Persona 13: Lịch tuần 7 ngày phân biệt T2-T7 đi làm với Chủ nhật nghỉ', () => {
+    const week = planWeekSchedule(
+      {
+        wakeTime: '06:30',
+        sleepTime: '23:00',
+        workStartTime: '08:30',
+        workEndTime: '17:30',
+        healthMode: HealthMode.WEIGHT_LOSS,
+        targetCalories: 1800,
+        preferences: { workDays: DEFAULT_WORK_DAYS },
+        currentTimeStr: '08:00',
+        applyMidDayRule: false,
+      },
+      '2026-12-14', // Monday -> Sunday 2026-12-20
+    );
+    expect(week.days).toHaveLength(7);
+    const monday = week.days[0];
+    const saturday = week.days[5];
+    const sunday = week.days[6];
+    expect(monday.dayOfWeek).toBe(1);
+    expect(monday.isWeekendSchedule).toBe(false);
+    expect(saturday.dayOfWeek).toBe(6);
+    expect(saturday.isWeekendSchedule).toBe(false);
+    expect(sunday.dayOfWeek).toBe(7);
+    expect(sunday.isWeekendSchedule).toBe(true);
   });
 });

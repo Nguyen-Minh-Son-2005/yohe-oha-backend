@@ -23,6 +23,19 @@ export enum HealthMode {
   GYM = 'GYM',
 }
 
+export const DEFAULT_WORK_DAYS: number[] = [1, 2, 3, 4, 5, 6]; // Mon..Sat (1=Mon .. 7=Sun)
+
+export interface UserPreferences {
+  workDays?: number[];
+  dailyBudgetVnd?: number | null;
+  allergies?: string[];
+  isVegetarian?: boolean;
+  canCook?: boolean;
+  hasChronicCondition?: boolean;
+  chronicNote?: string | null;
+  skipLunchNap?: boolean;
+}
+
 export enum BmiCategory {
   UNDERWEIGHT = 'UNDERWEIGHT',
   NORMAL = 'NORMAL',

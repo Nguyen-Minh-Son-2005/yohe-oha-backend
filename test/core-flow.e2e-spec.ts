@@ -25,12 +25,20 @@ interface MainTaskBody {
   endTime: string;
   bufferMinutes: number;
   status: string;
+  metadata?: {
+    tip?: string;
+    caloriesHint?: number;
+    isRequired?: boolean;
+    isWeekendSchedule?: boolean;
+  };
 }
 
 interface DashboardBody {
   date: string;
   currentTime: string;
   dayBoundaryTime: string;
+  scheduleWarnings?: string[];
+  isWeekendSchedule?: boolean;
   progress: {
     mainTaskPoints: number;
     quantitativePoints: number;
@@ -48,7 +56,7 @@ interface DashboardBody {
 describe('Core User Flow on PostgreSQL (e2e)', () => {
   let app: INestApplication<App>;
   let dataSource: DataSource;
-  let createdUserId: string | null = null;
+  const createdUserIds: string[] = [];
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -70,10 +78,10 @@ describe('Core User Flow on PostgreSQL (e2e)', () => {
   });
 
   afterAll(async () => {
-    if (createdUserId && dataSource?.isInitialized) {
-      await dataSource.query('DELETE FROM users WHERE id = $1', [
-        createdUserId,
-      ]);
+    if (createdUserIds.length > 0 && dataSource?.isInitialized) {
+      for (const uid of createdUserIds) {
+        await dataSource.query('DELETE FROM users WHERE id = $1', [uid]);
+      }
     }
     if (app) {
       await app.close();
@@ -99,7 +107,7 @@ describe('Core User Flow on PostgreSQL (e2e)', () => {
       accessToken: string;
       user: { id: string; hasProfile: boolean; nickname: string };
     };
-    createdUserId = regBody.user.id;
+    createdUserIds.push(regBody.user.id);
     expect(regBody.accessToken).toBeTruthy();
     expect(regBody.user.hasProfile).toBe(false);
 
@@ -355,5 +363,185 @@ describe('Core User Flow on PostgreSQL (e2e)', () => {
     expect(dbHealthBody.status).toBe('connected');
     expect(dbHealthBody.database).toBeUndefined();
     expect(dbHealthBody.username).toBeUndefined();
+  }, 30000);
+
+  it('Stage 1 E2E: Personalized GYM onboarding, chronic safety lock, safe re-plan & 7-day weekly-plan', async () => {
+    const server = app.getHttpServer();
+    const uniqueSuffix = `s1-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const email = `e2e.${uniqueSuffix}@example.com`;
+    const password = 'E2ePassword123!';
+
+    const regRes = await request(server)
+      .post('/api/v1/auth/register')
+      .send({
+        email,
+        password,
+        nickname: 'Stage1Tester',
+      })
+      .expect(201);
+    createdUserIds.push((regRes.body as { user: { id: string } }).user.id);
+
+    const loginRes = await request(server)
+      .post('/api/v1/auth/login')
+      .send({ email, password })
+      .expect(201);
+    const token = (loginRes.body as { accessToken: string }).accessToken;
+
+    await sleep(1100);
+
+    // 1. Onboarding with GYM + preferences
+    const gymProfileRes = await request(server)
+      .post('/api/v1/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        birthDate: '2001-04-10',
+        gender: 'MALE',
+        heightCm: 175,
+        weightKg: 70,
+        activityLevel: 'MODERATE',
+        wakeTime: '06:30',
+        sleepTime: '23:30',
+        workStartTime: '08:30',
+        workEndTime: '17:30',
+        healthMode: 'GYM',
+        preferences: {
+          workDays: [1, 2, 3, 4, 5, 6],
+          isVegetarian: true,
+          allergies: ['hải sản'],
+          dailyBudgetVnd: 150000,
+        },
+      })
+      .expect(201);
+
+    const gymProfile = (
+      gymProfileRes.body as {
+        profile: {
+          healthMode: string;
+          recommendedHealthMode: string;
+          preferences: { workDays: number[]; isVegetarian: boolean };
+        };
+      }
+    ).profile;
+    expect(gymProfile.healthMode).toBe('GYM');
+    expect(gymProfile.recommendedHealthMode).toBe('HEALTHY_NEUTRAL');
+    expect(gymProfile.preferences.workDays).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(gymProfile.preferences.isVegetarian).toBe(true);
+
+    // 2. Dashboard reflects schedule metadata & caloriesHint
+    const dashRes = await request(server)
+      .get('/api/v1/dashboard/today')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const dash = dashRes.body as DashboardBody;
+    expect(Array.isArray(dash.scheduleWarnings)).toBe(true);
+    expect(typeof dash.isWeekendSchedule).toBe('boolean');
+
+    const mealTask = dash.mainTasks.find((t) => t.category === 'MEAL');
+    if (mealTask) {
+      expect(mealTask.metadata?.caloriesHint).toBeGreaterThan(0);
+      expect(typeof mealTask.metadata?.isRequired).toBe('boolean');
+    }
+
+    // 3. Check any currently valid MAIN task -> update profile -> COMPLETED task is preserved
+    const checkableTask = dash.mainTasks.find((t) => {
+      const ev = evaluateTimeWindow(t, dash.currentTime, dash.dayBoundaryTime);
+      return !ev.isTooEarly && !ev.isExpired;
+    });
+
+    if (checkableTask) {
+      await sleep(1100);
+      await request(server)
+        .post(`/api/v1/tasks/${checkableTask.id}/check`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          clientTime: new Date().toISOString(),
+          clientEventId: `e2e-s1-check-${Date.now()}`,
+        })
+        .expect(201);
+    }
+
+    await sleep(1100);
+    await request(server)
+      .post('/api/v1/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        birthDate: '2001-04-10',
+        gender: 'MALE',
+        heightCm: 175,
+        weightKg: 70,
+        activityLevel: 'MODERATE',
+        wakeTime: '06:30',
+        sleepTime: '23:30',
+        workStartTime: '09:00',
+        workEndTime: '18:00',
+        healthMode: 'WEIGHT_LOSS',
+        preferences: {
+          workDays: [1, 2, 3, 4, 5, 6],
+        },
+      })
+      .expect(201);
+
+    if (checkableTask) {
+      const dashAfter = (
+        await request(server)
+          .get('/api/v1/dashboard/today')
+          .set('Authorization', `Bearer ${token}`)
+          .expect(200)
+      ).body as DashboardBody;
+      const preserved = dashAfter.mainTasks.find(
+        (t) => t.id === checkableTask.id,
+      );
+      expect(preserved).toBeDefined();
+      expect(preserved?.status).toBe('COMPLETED');
+    }
+
+    // 4. Chronic condition safety lock overrides GYM -> HEALTHY_NEUTRAL + medicalWarning
+    await sleep(1100);
+    const chronicRes = await request(server)
+      .post('/api/v1/profile')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        birthDate: '2001-04-10',
+        gender: 'MALE',
+        heightCm: 175,
+        weightKg: 70,
+        activityLevel: 'MODERATE',
+        wakeTime: '06:30',
+        sleepTime: '23:30',
+        workStartTime: '09:00',
+        workEndTime: '18:00',
+        healthMode: 'GYM',
+        preferences: {
+          workDays: [1, 2, 3, 4, 5, 6],
+          hasChronicCondition: true,
+        },
+      })
+      .expect(201);
+    const chronicProfile = (
+      chronicRes.body as {
+        profile: { healthMode: string; medicalWarning: string | null };
+      }
+    ).profile;
+    expect(chronicProfile.healthMode).toBe('HEALTHY_NEUTRAL');
+    expect(chronicProfile.medicalWarning).toContain('bác sĩ');
+
+    // 5. GET /api/v1/dashboard/weekly-plan -> 7 days, Sunday isWeekendSchedule = true
+    const weekRes = await request(server)
+      .get('/api/v1/dashboard/weekly-plan')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const weekBody = weekRes.body as {
+      days: Array<{
+        dayOfWeek: number;
+        isWeekendSchedule: boolean;
+        tasks: unknown[];
+      }>;
+    };
+    expect(weekBody.days).toHaveLength(7);
+    const sunday = weekBody.days.find((d) => d.dayOfWeek === 7);
+    expect(sunday?.isWeekendSchedule).toBe(true);
+    for (const d of weekBody.days.filter((x) => x.dayOfWeek >= 1 && x.dayOfWeek <= 6)) {
+      expect(d.isWeekendSchedule).toBe(false);
+    }
   }, 30000);
 });

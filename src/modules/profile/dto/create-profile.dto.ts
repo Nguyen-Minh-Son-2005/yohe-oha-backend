@@ -1,15 +1,70 @@
+import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  ArrayUnique,
+  IsArray,
+  IsBoolean,
+  IsEnum,
   IsInt,
   IsNumber,
-  IsString,
   IsOptional,
-  Min,
+  IsString,
+  Matches,
   Max,
   MaxLength,
-  Matches,
-  IsEnum,
+  Min,
+  ValidateNested,
 } from 'class-validator';
-import { ActivityLevel, Gender } from '../../../common/domain.enums';
+import {
+  ActivityLevel,
+  Gender,
+  HealthMode,
+} from '../../../common/domain.enums';
+
+export class UserPreferencesDto {
+  @IsOptional()
+  @IsArray({ message: 'Danh sách ngày làm việc phải là mảng' })
+  @ArrayUnique({ message: 'Ngày làm việc không được trùng lặp' })
+  @ArrayMaxSize(7)
+  @IsInt({ each: true, message: 'Ngày làm việc phải là số nguyên 1..7' })
+  @Min(1, { each: true })
+  @Max(7, { each: true })
+  workDays?: number[];
+
+  @IsOptional()
+  @IsNumber({}, { message: 'Ngân sách ăn uống phải là số' })
+  @Min(0, { message: 'Ngân sách không được âm' })
+  @Max(10000000, { message: 'Ngân sách vượt quá giới hạn hợp lệ' })
+  dailyBudgetVnd?: number | null;
+
+  @IsOptional()
+  @IsArray({ message: 'Danh sách dị ứng phải là mảng' })
+  @ArrayMaxSize(15, { message: 'Tối đa 15 mục dị ứng' })
+  @IsString({ each: true })
+  @MaxLength(60, { each: true })
+  allergies?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  isVegetarian?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  canCook?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  hasChronicCondition?: boolean;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  chronicNote?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  skipLunchNap?: boolean;
+}
 
 export class CreateProfileDto {
   @IsOptional()
@@ -70,4 +125,13 @@ export class CreateProfileDto {
   @IsString()
   @MaxLength(64)
   timezone?: string;
+
+  @IsOptional()
+  @IsEnum(HealthMode, { message: 'Chế độ mục tiêu không hợp lệ' })
+  healthMode?: HealthMode;
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => UserPreferencesDto)
+  preferences?: UserPreferencesDto;
 }

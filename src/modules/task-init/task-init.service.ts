@@ -12,6 +12,11 @@ import {
   TaskType,
 } from '../../common/domain.enums';
 import {
+  DEFAULT_DAY_BOUNDARY,
+  normalizeMinutesForDayBoundary,
+} from '../../common/time.utils';
+import {
+  DailyPlanInput,
   calculateQuantitativePoints,
   computeSleepWindow,
   planDailyTasks,
@@ -82,14 +87,11 @@ export class TaskInitService {
     });
 
     if (existingTasksCount === 0) {
-      const plannedTasks = planDailyTasks({
-        sleepTime: profile.sleepTime,
-        currentTimeStr: options.currentTimeStr,
-        dayBoundaryTime: options.dayBoundaryTime,
-        applyMidDayRule: options.applyMidDayRule,
-      });
+      const planResult = planDailyTasks(
+        this.buildDailyPlanInput(profile, targetDate, options),
+      );
 
-      const tasksToCreate = plannedTasks.map((t) =>
+      const tasksToCreate = planResult.tasks.map((t) =>
         manager.create(DailyTask, {
           userId,
           taskDate: targetDate,
@@ -116,6 +118,7 @@ export class TaskInitService {
         targetDate,
         sleepWindow.startTime,
         sleepWindow.endTime,
+        options,
       );
     }
 
@@ -137,6 +140,42 @@ export class TaskInitService {
       .execute();
   }
 
+  private buildDailyPlanInput(
+    profile: UserProfile,
+    targetDate: string,
+    options: InitializeTasksOptions,
+  ): DailyPlanInput {
+    return {
+      wakeTime: profile.wakeTime,
+      sleepTime: profile.sleepTime,
+      workStartTime: profile.workStartTime,
+      workEndTime: profile.workEndTime,
+      targetDate,
+      healthMode: profile.healthMode,
+      targetCalories: profile.targetCalories,
+      preferences: profile.preferences,
+      currentTimeStr: options.currentTimeStr,
+      dayBoundaryTime: options.dayBoundaryTime,
+      applyMidDayRule: options.applyMidDayRule,
+    };
+  }
+
+  private resolveTaskSlotKey(task: {
+    category: TaskCategory;
+    title: string;
+    startTime: string;
+  }): string {
+    if (task.category !== TaskCategory.MEAL) {
+      return task.category;
+    }
+    const lower = task.title.toLowerCase();
+    if (lower.includes('sáng')) return 'MEAL_BREAKFAST';
+    if (lower.includes('trưa')) return 'MEAL_LUNCH';
+    if (lower.includes('phụ')) return 'MEAL_SNACK';
+    if (lower.includes('tối')) return 'MEAL_DINNER';
+    return `MEAL_${task.startTime}`;
+  }
+
   private async syncExistingTargetsForDate(
     manager: EntityManager,
     userId: string,
@@ -144,6 +183,7 @@ export class TaskInitService {
     targetDate: string,
     sleepStartTime: string,
     sleepEndTime: string,
+    options: InitializeTasksOptions,
   ): Promise<void> {
     const quantTasks = await manager.find(QuantitativeTask, {
       where: { userId, taskDate: targetDate },
@@ -173,6 +213,17 @@ export class TaskInitService {
       }
     }
 
+    const planResult = planDailyTasks({
+      ...this.buildDailyPlanInput(profile, targetDate, options),
+      applyMidDayRule: false,
+    });
+    const plannedMain = planResult.tasks.filter(
+      (t) => t.taskType === TaskType.MAIN,
+    );
+    const plannedSleep = plannedMain.find(
+      (t) => t.category === TaskCategory.SLEEP,
+    );
+
     const sleepTask = await manager.findOne(DailyTask, {
       where: {
         userId,
@@ -181,18 +232,87 @@ export class TaskInitService {
         taskType: TaskType.MAIN,
       },
     });
-    if (
-      sleepTask &&
-      sleepTask.status !== TaskStatus.COMPLETED &&
-      (sleepTask.startTime !== sleepStartTime ||
-        sleepTask.endTime !== sleepEndTime)
-    ) {
-      sleepTask.startTime = sleepStartTime;
-      sleepTask.endTime = sleepEndTime;
-      await manager.save(DailyTask, sleepTask);
+    if (sleepTask && sleepTask.status !== TaskStatus.COMPLETED) {
+      const nextStart = plannedSleep?.startTime ?? sleepStartTime;
+      const nextEnd = plannedSleep?.endTime ?? sleepEndTime;
+      const nextMeta = plannedSleep?.metadata ?? sleepTask.metadata;
+      if (
+        sleepTask.startTime !== nextStart ||
+        sleepTask.endTime !== nextEnd
+      ) {
+        sleepTask.startTime = nextStart;
+        sleepTask.endTime = nextEnd;
+        sleepTask.metadata = nextMeta;
+        await manager.save(DailyTask, sleepTask);
+      }
     }
 
-    if (quantPointsChanged) {
+    let mainTasksChanged = false;
+    if (
+      typeof manager.delete === 'function' &&
+      typeof manager.create === 'function'
+    ) {
+      const existingMainTasks = await manager.find(DailyTask, {
+        where: { userId, taskDate: targetDate, taskType: TaskType.MAIN },
+      });
+      const completedSlotKeys = new Set(
+        existingMainTasks
+          .filter((t) => t.status === TaskStatus.COMPLETED)
+          .map((t) => this.resolveTaskSlotKey(t)),
+      );
+      const uncompletedNonSleep = existingMainTasks.filter(
+        (t) =>
+          t.category !== TaskCategory.SLEEP &&
+          t.status !== TaskStatus.COMPLETED &&
+          Boolean(t.id),
+      );
+
+      const boundary = options.dayBoundaryTime ?? DEFAULT_DAY_BOUNDARY;
+      const currentNorm = normalizeMinutesForDayBoundary(
+        options.currentTimeStr,
+        boundary,
+      );
+
+      const replacementSpecs = plannedMain.filter((spec) => {
+        if (spec.category === TaskCategory.SLEEP) return false;
+        const slotKey = this.resolveTaskSlotKey(spec);
+        if (completedSlotKeys.has(slotKey)) return false;
+        return (
+          normalizeMinutesForDayBoundary(spec.endTime, boundary) >= currentNorm
+        );
+      });
+
+      if (uncompletedNonSleep.length > 0) {
+        await manager.delete(
+          DailyTask,
+          uncompletedNonSleep.map((t) => t.id),
+        );
+        mainTasksChanged = true;
+      }
+
+      if (replacementSpecs.length > 0) {
+        const recreated = replacementSpecs.map((t) =>
+          manager.create(DailyTask, {
+            userId,
+            taskDate: targetDate,
+            title: t.title,
+            category: t.category,
+            taskType: t.taskType,
+            startTime: t.startTime,
+            endTime: t.endTime,
+            durationMinutes: t.durationMinutes ?? undefined,
+            bufferMinutes: t.bufferMinutes,
+            basePoints: t.basePoints,
+            status: TaskStatus.UPCOMING,
+            metadata: t.metadata,
+          }),
+        );
+        await manager.save(DailyTask, recreated);
+        mainTasksChanged = true;
+      }
+    }
+
+    if (quantPointsChanged || mainTasksChanged) {
       const progress = await manager.findOne(DailyProgress, {
         where: { userId, progressDate: targetDate },
       });

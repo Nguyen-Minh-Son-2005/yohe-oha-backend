@@ -30,6 +30,11 @@ export class DashboardController {
     return this.dashboardService.getTodayDashboard(user.id);
   }
 
+  @Get('dashboard/weekly-plan')
+  getWeeklyPlan(@GetUser() user: User) {
+    return this.dashboardService.getWeeklyPlan(user.id);
+  }
+
   @Post('tasks/:id/check')
   checkTask(
     @GetUser() user: User,

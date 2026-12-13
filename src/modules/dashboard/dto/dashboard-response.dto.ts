@@ -1,4 +1,5 @@
 import {
+  HealthMode,
   MessageCategory,
   MessageTimeSlot,
   QuantitativeMetricType,
@@ -7,6 +8,7 @@ import {
   TaskStatus,
   TaskType,
 } from '../../../common/domain.enums';
+import { WeekPlanDay } from '../../../domain/schedule.planner';
 import { DailyTask } from '../../../entities/daily-task.entity';
 import { QuantitativeTask } from '../../../entities/quantitative-task.entity';
 
@@ -72,6 +74,15 @@ export interface TodayDashboardResponseDto {
   quantitativeTasks: SerializedQuantTaskDto[];
   mainTasks: SerializedTaskDto[];
   miniEvents: SerializedTaskDto[];
+  scheduleWarnings?: string[];
+  isWeekendSchedule?: boolean;
+}
+
+export interface WeeklyPlanResponseDto {
+  startDate: string;
+  effectiveHealthMode: HealthMode;
+  days: WeekPlanDay[];
+  weeklyWarnings: string[];
 }
 
 export interface CheckTaskResponseDto {
