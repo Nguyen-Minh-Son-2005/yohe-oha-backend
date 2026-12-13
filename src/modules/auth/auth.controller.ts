@@ -6,10 +6,14 @@ import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { GetUser } from './get-user.decorator';
 import { User } from '../../entities/user.entity';
+import { ProfileService } from '../profile/profile.service';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private authService: AuthService) {}
+  constructor(
+    private authService: AuthService,
+    private profileService: ProfileService,
+  ) {}
 
   @Throttle({
     short: { ttl: 60000, limit: 5 },
@@ -31,14 +35,15 @@ export class AuthController {
 
   @UseGuards(JwtAuthGuard)
   @Get('me')
-  getProfile(@GetUser() user: User) {
+  async getProfile(@GetUser() user: User) {
+    const { profile } = await this.profileService.getProfile(user.id);
     return {
       id: user.id,
       email: user.email,
       nickname: user.nickname,
       role: user.role,
-      hasProfile: !!user.profile,
-      profile: user.profile,
+      hasProfile: !!profile,
+      profile,
     };
   }
 }

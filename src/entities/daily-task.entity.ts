@@ -11,6 +11,7 @@ import {
 } from 'typeorm';
 import { User } from './user.entity';
 import { TaskCheckLog } from './task-check-log.entity';
+import { TaskCategory, TaskStatus, TaskType } from '../common/domain.enums';
 
 @Entity('daily_tasks')
 @Index(['userId', 'taskDate'])
@@ -32,10 +33,10 @@ export class DailyTask {
   title: string;
 
   @Column({ type: 'varchar', length: 50 })
-  category: string; // MEAL, SLEEP, EXERCISE, REST
+  category: TaskCategory;
 
-  @Column({ type: 'varchar', length: 20, name: 'task_type', default: 'MAIN' })
-  taskType: string; // MAIN, MINI_EVENT
+  @Column({ type: 'varchar', length: 20, name: 'task_type', default: TaskType.MAIN })
+  taskType: TaskType;
 
   @Column({ type: 'varchar', length: 10, name: 'start_time' })
   startTime: string; // HH:mm
@@ -52,8 +53,8 @@ export class DailyTask {
   @Column({ type: 'int', name: 'base_points', default: 10 })
   basePoints: number;
 
-  @Column({ type: 'varchar', length: 20, default: 'UPCOMING' })
-  status: string; // UPCOMING, ONGOING, COMPLETED, MISSED
+  @Column({ type: 'varchar', length: 20, default: TaskStatus.UPCOMING })
+  status: TaskStatus;
 
   @Column({ type: 'jsonb', default: {} })
   metadata: Record<string, any>;

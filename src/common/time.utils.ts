@@ -1,3 +1,5 @@
+import { MessageTimeSlot, TaskStatus } from './domain.enums';
+
 export const DEFAULT_TIMEZONE = 'Asia/Ho_Chi_Minh';
 export const DEFAULT_DAY_BOUNDARY = '04:30';
 
@@ -14,7 +16,7 @@ export interface TimeWindowEvaluation {
   inBufferWindow: boolean;
   isTooEarly: boolean;
   isTooLate: boolean;
-  status: 'UPCOMING' | 'ONGOING' | 'MISSED';
+  status: TaskStatus;
 }
 
 export interface ScheduleProfileWindow {
@@ -27,6 +29,16 @@ export interface ScheduleProfileWindow {
 export function toMinutes(timeStr: string): number {
   const [h, m] = timeStr.split(':').map(Number);
   return h * 60 + m;
+}
+
+export function addMinutesToTimeStr(
+  timeStr: string,
+  deltaMinutes: number,
+): string {
+  const total = (((toMinutes(timeStr) + deltaMinutes) % 1440) + 1440) % 1440;
+  const hours = Math.floor(total / 60);
+  const minutes = total % 60;
+  return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`;
 }
 
 /**
@@ -134,11 +146,11 @@ export function evaluateTimeWindow(
   const isTooEarly = currentMins < startMins - buffer;
   const isTooLate = currentMins > endMins + buffer;
 
-  let status: 'UPCOMING' | 'ONGOING' | 'MISSED' = 'UPCOMING';
+  let status: TaskStatus = TaskStatus.UPCOMING;
   if (inExactWindow) {
-    status = 'ONGOING';
+    status = TaskStatus.ONGOING;
   } else if (isTooLate) {
-    status = 'MISSED';
+    status = TaskStatus.MISSED;
   }
 
   return { inExactWindow, inBufferWindow, isTooEarly, isTooLate, status };
@@ -151,7 +163,7 @@ export function resolveScheduleSlot(
   currentTimeStr: string,
   profile?: ScheduleProfileWindow | null,
   dayBoundaryTime: string = DEFAULT_DAY_BOUNDARY,
-): { slot: string; greeting: string } {
+): { slot: MessageTimeSlot; greeting: string } {
   const boundaryMins = toMinutes(dayBoundaryTime);
   const rawCurrentMins = toMinutes(currentTimeStr);
   const normalize = (mins: number) => (mins < boundaryMins ? mins + 1440 : mins);
@@ -169,14 +181,14 @@ export function resolveScheduleSlot(
     if (sleepMins !== null) {
       const sleepNorm = normalize(sleepMins);
       if (currentNorm >= sleepNorm) {
-        return { slot: 'POST_SLEEP', greeting: 'Đã khuya rồi đấy!' };
+        return { slot: MessageTimeSlot.POST_SLEEP, greeting: 'Đã khuya rồi đấy!' };
       }
     }
 
     // 2. After 04:30 day boundary and before wakeTime -> EARLY_MORNING
     if (wakeMins !== null && wakeMins > boundaryMins) {
       if (rawCurrentMins >= boundaryMins && rawCurrentMins < wakeMins) {
-        return { slot: 'EARLY_MORNING', greeting: 'Vẫn còn khá sớm đấy!' };
+        return { slot: MessageTimeSlot.EARLY_MORNING, greeting: 'Vẫn còn khá sớm đấy!' };
       }
     }
 
@@ -188,17 +200,17 @@ export function resolveScheduleSlot(
         workEndNorm += 1440;
       }
       if (currentNorm >= workStartNorm && currentNorm <= workEndNorm) {
-        return { slot: 'WORKING', greeting: 'Tập trung làm việc nhé!' };
+        return { slot: MessageTimeSlot.WORKING, greeting: 'Tập trung làm việc nhé!' };
       }
     }
   }
 
   // 4. Fallback by exact minute-of-day (fixes integer hour < 11.5 bug)
   if (rawCurrentMins >= 300 && rawCurrentMins < 690) {
-    return { slot: 'MORNING', greeting: 'Chào buổi sáng!' };
+    return { slot: MessageTimeSlot.MORNING, greeting: 'Chào buổi sáng!' };
   }
   if (rawCurrentMins >= 690 && rawCurrentMins < 1080) {
-    return { slot: 'AFTERNOON', greeting: 'Chào buổi chiều!' };
+    return { slot: MessageTimeSlot.AFTERNOON, greeting: 'Chào buổi chiều!' };
   }
-  return { slot: 'EVENING', greeting: 'Chào buổi tối!' };
+  return { slot: MessageTimeSlot.EVENING, greeting: 'Chào buổi tối!' };
 }

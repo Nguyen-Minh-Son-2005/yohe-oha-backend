@@ -5,8 +5,11 @@ import {
   Param,
   Body,
   UseGuards,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import { DashboardService } from './dashboard.service';
+import { TaskActionService } from './services/task-action.service';
+import { QuantitativeService } from './services/quantitative.service';
 import { CheckTaskDto } from './dto/check-task.dto';
 import { IncrementQuantitativeDto } from './dto/increment-quantitative.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
@@ -16,7 +19,11 @@ import { User } from '../../entities/user.entity';
 @Controller()
 @UseGuards(JwtAuthGuard)
 export class DashboardController {
-  constructor(private readonly dashboardService: DashboardService) {}
+  constructor(
+    private readonly dashboardService: DashboardService,
+    private readonly taskActionService: TaskActionService,
+    private readonly quantitativeService: QuantitativeService,
+  ) {}
 
   @Get('dashboard/today')
   getTodayDashboard(@GetUser() user: User) {
@@ -26,10 +33,10 @@ export class DashboardController {
   @Post('tasks/:id/check')
   checkTask(
     @GetUser() user: User,
-    @Param('id') taskId: string,
+    @Param('id', ParseUUIDPipe) taskId: string,
     @Body() dto: CheckTaskDto,
   ) {
-    return this.dashboardService.checkTask(
+    return this.taskActionService.checkTask(
       user.id,
       taskId,
       dto?.clientTime,
@@ -40,10 +47,10 @@ export class DashboardController {
   @Post('quantitative/:id/increment')
   incrementQuantitative(
     @GetUser() user: User,
-    @Param('id') taskId: string,
+    @Param('id', ParseUUIDPipe) taskId: string,
     @Body() dto: IncrementQuantitativeDto,
   ) {
-    return this.dashboardService.incrementQuantitative(
+    return this.quantitativeService.incrementQuantitative(
       user.id,
       taskId,
       dto?.amount,
@@ -54,10 +61,10 @@ export class DashboardController {
   @Post('mini-events/:id/complete')
   completeMiniEvent(
     @GetUser() user: User,
-    @Param('id') taskId: string,
+    @Param('id', ParseUUIDPipe) taskId: string,
     @Body() dto?: CheckTaskDto,
   ) {
-    return this.dashboardService.completeMiniEvent(
+    return this.taskActionService.completeMiniEvent(
       user.id,
       taskId,
       dto?.clientTime,

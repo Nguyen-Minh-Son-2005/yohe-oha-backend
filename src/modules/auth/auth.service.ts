@@ -9,8 +9,20 @@ import { Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcryptjs';
 import { User } from '../../entities/user.entity';
+import { UserRole } from '../../common/domain.enums';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  'mailinator.com',
+  '10minutemail.com',
+  'temp-mail.org',
+  'guerrillamail.com',
+  'sharklasers.com',
+  'throwawaymail.com',
+  'yopmail.com',
+  'trashmail.com',
+]);
 
 @Injectable()
 export class AuthService {
@@ -25,19 +37,14 @@ export class AuthService {
     const cleanNickname = dto.nickname.trim();
 
     // Anti-spam: Blacklist disposable/temp email domains
-    const DISPOSABLE_DOMAINS = [
-      'mailinator.com',
-      '10minutemail.com',
-      'temp-mail.org',
-      'guerrillamail.com',
-      'sharklasers.com',
-      'throwawaymail.com',
-      'yopmail.com',
-      'trashmail.com',
-    ];
     const emailParts = cleanEmail.split('@');
-    if (emailParts.length === 2 && DISPOSABLE_DOMAINS.includes(emailParts[1])) {
-      throw new BadRequestException('Hệ thống không chấp nhận địa chỉ email tạm thời');
+    if (
+      emailParts.length === 2 &&
+      DISPOSABLE_EMAIL_DOMAINS.has(emailParts[1])
+    ) {
+      throw new BadRequestException(
+        'Hệ thống không chấp nhận địa chỉ email tạm thời',
+      );
     }
 
     const existing = await this.userRepository.findOne({
@@ -55,7 +62,7 @@ export class AuthService {
       email: cleanEmail,
       passwordHash,
       nickname: cleanNickname,
-      role: 'USER',
+      role: UserRole.USER,
     });
 
     await this.userRepository.save(user);
@@ -64,20 +71,15 @@ export class AuthService {
 
     return {
       message: 'Đăng ký tài khoản thành công',
-      user: {
-        id: user.id,
-        email: user.email,
-        nickname: user.nickname,
-        role: user.role,
-        hasProfile: false,
-      },
+      user: this.toAuthUser(user, false),
       accessToken: token,
     };
   }
 
   async login(dto: LoginDto) {
+    const cleanEmail = dto.email.trim().toLowerCase();
     const user = await this.userRepository.findOne({
-      where: { email: dto.email.toLowerCase() },
+      where: { email: cleanEmail },
       relations: { profile: true },
     });
 
@@ -94,14 +96,18 @@ export class AuthService {
 
     return {
       message: 'Đăng nhập thành công',
-      user: {
-        id: user.id,
-        email: user.email,
-        nickname: user.nickname,
-        role: user.role,
-        hasProfile: !!user.profile,
-      },
+      user: this.toAuthUser(user, !!user.profile),
       accessToken: token,
+    };
+  }
+
+  private toAuthUser(user: User, hasProfile: boolean) {
+    return {
+      id: user.id,
+      email: user.email,
+      nickname: user.nickname,
+      role: user.role,
+      hasProfile,
     };
   }
 

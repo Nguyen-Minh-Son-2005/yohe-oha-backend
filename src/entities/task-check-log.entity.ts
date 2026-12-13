@@ -9,6 +9,7 @@ import {
 } from 'typeorm';
 import { DailyTask } from './daily-task.entity';
 import { User } from './user.entity';
+import { TaskCheckType } from '../common/domain.enums';
 
 @Entity('task_check_logs')
 export class TaskCheckLog {
@@ -41,7 +42,7 @@ export class TaskCheckLog {
   pointsAwarded: number;
 
   @Column({ type: 'varchar', length: 30, name: 'check_type' })
-  checkType: string; // EXACT_WINDOW, BUFFER_WINDOW, MINI_EVENT
+  checkType: TaskCheckType;
 
   @Column({ type: 'varchar', length: 64, name: 'client_event_id', nullable: true, unique: true })
   clientEventId?: string | null;

@@ -5,12 +5,14 @@ import { DEFAULT_DAY_BOUNDARY, DEFAULT_TIMEZONE } from './time.utils';
 
 export const CACHE_KEYS = {
   TIME_CONFIGS: 'sys:time_configs',
+  authUserById: (userId: string) => `auth:user:${userId}`,
   profileByUser: (userId: string) => `profile:entity:${userId}`,
   messagesBySlots: (slots: string[]) => `sys:messages:${slots.join(',')}`,
 } as const;
 
 export const CACHE_TTL_MS = {
   TIME_CONFIGS: 10 * 60 * 1000, // 10 minutes
+  AUTH_USER: 60 * 1000, // 1 minute
   MESSAGES: 5 * 60 * 1000, // 5 minutes
   PROFILE: 5 * 60 * 1000, // 5 minutes
 } as const;

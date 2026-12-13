@@ -11,6 +11,7 @@ import { UserProfile } from './user-profile.entity';
 import { DailyTask } from './daily-task.entity';
 import { QuantitativeTask } from './quantitative-task.entity';
 import { DailyProgress } from './daily-progress.entity';
+import { UserRole } from '../common/domain.enums';
 
 @Entity('users')
 export class User {
@@ -26,8 +27,8 @@ export class User {
   @Column({ type: 'varchar', length: 100 })
   nickname: string;
 
-  @Column({ type: 'varchar', length: 20, default: 'USER' })
-  role: string;
+  @Column({ type: 'varchar', length: 20, default: UserRole.USER })
+  role: UserRole;
 
   @CreateDateColumn({ type: 'timestamptz', name: 'created_at' })
   createdAt: Date;

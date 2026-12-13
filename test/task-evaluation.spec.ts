@@ -1,13 +1,22 @@
 import { BadRequestException } from '@nestjs/common';
 import {
+  addMinutesToTimeStr,
   evaluateTimeWindow,
   getEffectiveDate,
   getZonedClock,
   resolveScheduleSlot,
 } from '../src/common/time.utils';
 import { DashboardService } from '../src/modules/dashboard/dashboard.service';
+import { ProgressService } from '../src/modules/dashboard/services/progress.service';
+import { MotivationalMessageService } from '../src/modules/dashboard/services/motivational-message.service';
+import { TaskActionService } from '../src/modules/dashboard/services/task-action.service';
+import { QuantitativeService } from '../src/modules/dashboard/services/quantitative.service';
 import { ProfileService } from '../src/modules/profile/profile.service';
 import { TaskInitService } from '../src/modules/task-init/task-init.service';
+import { AuthService } from '../src/modules/auth/auth.service';
+import { JwtStrategy } from '../src/modules/auth/jwt.strategy';
+import { GlobalHttpExceptionFilter } from '../src/common/http-exception.filter';
+import { ActivityLevel, Gender, UserRole } from '../src/common/domain.enums';
 
 describe('Time Utils (Timezone & 04:30 Day Boundary)', () => {
   const sampleMealTask = {
@@ -85,6 +94,155 @@ describe('Time Utils (Timezone & 04:30 Day Boundary)', () => {
     expect(resolveScheduleSlot('11:29', null).slot).toBe('MORNING');
     expect(resolveScheduleSlot('11:30', null).slot).toBe('AFTERNOON');
   });
+
+  it('should handle post-midnight sleepTime (e.g. 00:30) as a 60-minute window instead of 23 hours', () => {
+    const startTime = '00:30';
+    const endTime = addMinutesToTimeStr(startTime, 60);
+    expect(endTime).toBe('01:30');
+
+    const sleepTask = { startTime, endTime, bufferMinutes: 30 };
+    expect(evaluateTimeWindow(sleepTask, '01:00').status).toBe('ONGOING');
+    expect(evaluateTimeWindow(sleepTask, '02:01').status).toBe('MISSED');
+    expect(evaluateTimeWindow(sleepTask, '23:00').status).toBe('UPCOMING');
+  });
+});
+
+describe('TaskInitService (Sleep Window & Task Creation)', () => {
+  it('should compute SLEEP endTime dynamically as sleepTime + 60 minutes for post-midnight sleepers', async () => {
+    const savedTasks: any[] = [];
+    const qb = {
+      insert: jest.fn().mockReturnThis(),
+      into: jest.fn().mockReturnThis(),
+      values: jest.fn().mockReturnThis(),
+      orIgnore: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({}),
+    };
+    const manager = {
+      query: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn().mockResolvedValue(null),
+      createQueryBuilder: jest.fn(() => qb),
+      count: jest.fn().mockResolvedValue(0),
+      create: jest.fn((_cls: any, data: any) => data),
+      save: jest.fn((_cls: any, items: any[]) => {
+        savedTasks.push(...items);
+        return Promise.resolve(items);
+      }),
+    };
+
+    const service = new TaskInitService();
+    await service.initializeTasksForDate(
+      manager as any,
+      'u1',
+      {
+        sleepTime: '00:30',
+        targetWaterMl: 2000,
+        targetSteps: 8000,
+      } as any,
+      '2026-12-12',
+      {
+        applyMidDayRule: false,
+        currentTimeStr: '08:00',
+        dayBoundaryTime: '04:30',
+      },
+    );
+
+    const sleepTask = savedTasks.find((t) => t.category === 'SLEEP');
+    expect(sleepTask).toBeDefined();
+    expect(sleepTask.startTime).toBe('00:30');
+    expect(sleepTask.endTime).toBe('01:30');
+  });
+
+  it('should refresh existing today targets and uncompleted SLEEP window when syncExistingOnUpdate is true', async () => {
+    const waterTask = {
+      id: 'q-water',
+      metricType: 'WATER',
+      currentValue: 1000,
+      targetValue: 2000,
+      maxPoints: 20,
+      pointsEarned: 10,
+    };
+    const stepsTask = {
+      id: 'q-steps',
+      metricType: 'STEPS',
+      currentValue: 0,
+      targetValue: 6000,
+      maxPoints: 20,
+      pointsEarned: 0,
+    };
+    const sleepTask = {
+      id: 't-sleep',
+      category: 'SLEEP',
+      taskType: 'MAIN',
+      status: 'UPCOMING',
+      startTime: '22:30',
+      endTime: '23:30',
+      basePoints: 10,
+    };
+    const progress = {
+      id: 'dp-1',
+      mainTaskPoints: 0,
+      quantitativePoints: 10,
+      eventVaultPoints: 0,
+      isVaultUnlocked: false,
+      completionRate: 16.7,
+    };
+
+    const qb = {
+      insert: jest.fn().mockReturnThis(),
+      into: jest.fn().mockReturnThis(),
+      values: jest.fn().mockReturnThis(),
+      orIgnore: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({}),
+    };
+    const manager = {
+      query: jest.fn().mockResolvedValue([]),
+      findOne: jest.fn((cls: any, opts: any) => {
+        if (cls.name === 'SystemConfig') return Promise.resolve(null);
+        if (cls.name === 'DailyTask' && opts?.where?.category === 'SLEEP') {
+          return Promise.resolve(sleepTask);
+        }
+        if (cls.name === 'DailyProgress') return Promise.resolve(progress);
+        return Promise.resolve(null);
+      }),
+      find: jest.fn((cls: any) => {
+        if (cls.name === 'QuantitativeTask') {
+          return Promise.resolve([waterTask, stepsTask]);
+        }
+        if (cls.name === 'DailyTask') {
+          return Promise.resolve([sleepTask]);
+        }
+        return Promise.resolve([]);
+      }),
+      createQueryBuilder: jest.fn(() => qb),
+      count: jest.fn().mockResolvedValue(5),
+      save: jest.fn((_cls: any, entity: any) => Promise.resolve(entity)),
+    };
+
+    const service = new TaskInitService();
+    await service.initializeTasksForDate(
+      manager as any,
+      'u1',
+      {
+        sleepTime: '23:30',
+        targetWaterMl: 2500,
+        targetSteps: 10000,
+      } as any,
+      '2026-12-12',
+      {
+        applyMidDayRule: false,
+        currentTimeStr: '15:00',
+        dayBoundaryTime: '04:30',
+        syncExistingOnUpdate: true,
+      },
+    );
+
+    expect(waterTask.targetValue).toBe(2500);
+    expect(waterTask.pointsEarned).toBe(8); // 1000/2500 * 20
+    expect(stepsTask.targetValue).toBe(10000);
+    expect(sleepTask.startTime).toBe('23:30');
+    expect(sleepTask.endTime).toBe('00:30');
+    expect(progress.quantitativePoints).toBe(8);
+  });
 });
 
 describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)', () => {
@@ -160,15 +318,18 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
       transaction: jest.fn((cb: (m: any) => Promise<any>) => cb({})),
     };
 
+    const progressService = new ProgressService();
+    const messageService = new MotivationalMessageService(messageRepo as any);
     const service = new DashboardService(
       dataSource as any,
       taskRepo as any,
       quantRepo as any,
       progressRepo as any,
-      messageRepo as any,
       configRepo as any,
       profileRepo as any,
       taskInitService,
+      progressService,
+      messageService,
     );
 
     const res = await service.getTodayDashboard('u1');
@@ -223,15 +384,21 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
       }),
     };
 
+    const progressService = new ProgressService();
+    const messageService = new MotivationalMessageService(
+      messageRepo as any,
+      cacheManager as any,
+    );
     const service = new DashboardService(
       { transaction: jest.fn() } as any,
       taskRepo as any,
       quantRepo as any,
       progressRepo as any,
-      messageRepo as any,
       configRepo as any,
       profileRepo as any,
       {} as any,
+      progressService,
+      messageService,
       cacheManager as any,
     );
 
@@ -283,15 +450,9 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
       transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
     };
 
-    const service = new DashboardService(
+    const service = new QuantitativeService(
       dataSource as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
+      new ProgressService(),
     );
 
     const res = await service.incrementQuantitative('u1', 'q1', 200, 'q-evt-1');
@@ -346,15 +507,9 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
       transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
     };
 
-    const service = new DashboardService(
+    const service = new TaskActionService(
       dataSource as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
+      new ProgressService(),
     );
 
     const res = await service.checkTask('u1', 't1', undefined, 'evt-123');
@@ -373,15 +528,9 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
       transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
     };
 
-    const service = new DashboardService(
+    const service = new TaskActionService(
       dataSource as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
-      {} as any,
+      new ProgressService(),
     );
 
     await expect(
@@ -440,10 +589,10 @@ describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Cachin
     // Water = 90 * 35 = 3150 -> rounded to 100ml = 3200ml
     const res = await service.createOrUpdateProfile('u1', {
       age: 45,
-      gender: 'FEMALE',
+      gender: Gender.FEMALE,
       heightCm: 155,
       weightKg: 90,
-      activityLevel: 'SEDENTARY',
+      activityLevel: ActivityLevel.SEDENTARY,
       wakeTime: '06:30',
       sleepTime: '22:30',
       workStartTime: '08:00',
@@ -452,6 +601,7 @@ describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Cachin
 
     expect(res.profile.bmi).toBe(37.5);
     expect(res.profile.bmiCategory).toBe('OBESE_II');
+    expect(res.profile.bmiClassification.status).toBe('OBESE_II');
     expect(res.profile.bmr).toBe(1483);
     expect(res.profile.targetCalories).toBeGreaterThanOrEqual(res.profile.bmr);
     expect(res.profile.targetWaterMl).toBe(3200);
@@ -461,6 +611,57 @@ describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Cachin
     const cachedProfileRes = await service.getProfile('u1');
     expect(cachedProfileRes.profile?.targetWaterMl).toBe(3200);
     expect(profileRepo.findOne).not.toHaveBeenCalled();
+  });
+
+  it('should return 5-level OBESE_I classification and preserve existing healthMode on profile update', async () => {
+    const configRepo = {
+      manager: {
+        find: jest.fn().mockResolvedValue([]),
+      },
+    };
+    const taskInitService = {
+      initializeTasksForDate: jest.fn().mockResolvedValue(undefined),
+    } as unknown as TaskInitService;
+
+    const existingProfile = {
+      id: 'p-existing',
+      userId: 'u-existing',
+      healthMode: 'FAT_LOSS',
+    };
+    const manager = {
+      findOne: jest.fn().mockResolvedValue(existingProfile),
+      create: jest.fn((_cls: any, data: any) => ({ ...data })),
+      save: jest.fn((_cls: any, entity: any) => Promise.resolve(entity)),
+    };
+    const dataSource = {
+      transaction: jest.fn((cb: (m: any) => Promise<any>) => cb(manager)),
+    };
+
+    const service = new ProfileService(
+      dataSource as any,
+      {} as any,
+      configRepo as any,
+      taskInitService,
+    );
+
+    // BMI = 75 / (1.7^2) = 26.0 -> OBESE_I
+    const res = await service.createOrUpdateProfile('u-existing', {
+      age: 28,
+      gender: Gender.MALE,
+      heightCm: 170,
+      weightKg: 75,
+      activityLevel: ActivityLevel.MODERATE,
+      wakeTime: '06:30',
+      sleepTime: '22:30',
+    });
+
+    expect(res.profile.bmi).toBe(26);
+    expect(res.profile.bmiCategory).toBe('OBESE_I');
+    expect(res.profile.bmiClassification).toEqual({
+      status: 'OBESE_I',
+      label: 'Béo phì Độ I',
+    });
+    expect(res.profile.healthMode).toBe('FAT_LOSS');
   });
 
   it('should compute 60 kg user water target as 2100 ml (35 ml/kg) and reject age < 12', async () => {
@@ -493,10 +694,10 @@ describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Cachin
 
     const res = await service.createOrUpdateProfile('u2', {
       age: 22,
-      gender: 'MALE',
+      gender: Gender.MALE,
       heightCm: 170,
       weightKg: 60,
-      activityLevel: 'LIGHT',
+      activityLevel: ActivityLevel.LIGHT,
       wakeTime: '06:30',
       sleepTime: '22:30',
     });
@@ -505,13 +706,108 @@ describe('ProfileService (Health Metrics, Hydration 35ml/kg, Age 12-100 & Cachin
     await expect(
       service.createOrUpdateProfile('u3', {
         age: 11,
-        gender: 'MALE',
+        gender: Gender.MALE,
         heightCm: 150,
         weightKg: 45,
-        activityLevel: 'LIGHT',
+        activityLevel: ActivityLevel.LIGHT,
         wakeTime: '06:30',
         sleepTime: '22:30',
       }),
     ).rejects.toThrow(BadRequestException);
+  });
+});
+
+describe('AuthService (Email Normalization)', () => {
+  it('login should trim and lowercase email before querying userRepository', async () => {
+    const userRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+    };
+    const jwtService = { sign: jest.fn() };
+    const authService = new AuthService(userRepo as any, jwtService as any);
+
+    await expect(
+      authService.login({
+        email: '  User.Name@Example.COM  ',
+        password: 'secret123',
+      }),
+    ).rejects.toThrow();
+
+    expect(userRepo.findOne).toHaveBeenCalledWith({
+      where: { email: 'user.name@example.com' },
+      relations: { profile: true },
+    });
+  });
+});
+
+describe('JwtStrategy & GlobalHttpExceptionFilter', () => {
+  it('JwtStrategy should cache lightweight user lookup without joining profile', async () => {
+    const cacheStore = new Map<string, unknown>();
+    const cacheManager = {
+      get: jest.fn((key: string) => Promise.resolve(cacheStore.get(key))),
+      set: jest.fn((key: string, val: unknown) => {
+        cacheStore.set(key, val);
+        return Promise.resolve();
+      }),
+    };
+    const userRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        id: 'u-jwt',
+        email: 'jwt@example.com',
+        nickname: 'JWTUser',
+        role: UserRole.USER,
+      }),
+    };
+    const configService = {
+      getOrThrow: jest.fn().mockReturnValue('test-secret-key'),
+    };
+
+    const strategy = new JwtStrategy(
+      configService as any,
+      userRepo as any,
+      cacheManager as any,
+    );
+
+    const first = await strategy.validate({ sub: 'u-jwt', email: 'jwt@example.com' });
+    const second = await strategy.validate({ sub: 'u-jwt', email: 'jwt@example.com' });
+
+    expect(first.id).toBe('u-jwt');
+    expect(second.nickname).toBe('JWTUser');
+    expect(userRepo.findOne).toHaveBeenCalledTimes(1);
+    expect(userRepo.findOne).toHaveBeenCalledWith({
+      where: { id: 'u-jwt' },
+      select: { id: true, email: true, nickname: true, role: true },
+    });
+  });
+
+  it('GlobalHttpExceptionFilter should flatten ValidationPipe array messages into a single message + details', () => {
+    const filter = new GlobalHttpExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn(() => ({ json: jsonMock }));
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ status: statusMock }),
+        getRequest: () => ({ method: 'POST', originalUrl: '/api/v1/profile?x=1' }),
+      }),
+    };
+
+    filter.catch(
+      new BadRequestException({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: ['Chiều cao tối thiểu là 50 cm', 'Cân nặng tối thiểu là 20 kg'],
+      }),
+      host as any,
+    );
+
+    expect(statusMock).toHaveBeenCalledWith(400);
+    expect(jsonMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 400,
+        error: 'Bad Request',
+        message: 'Chiều cao tối thiểu là 50 cm',
+        details: ['Chiều cao tối thiểu là 50 cm', 'Cân nặng tối thiểu là 20 kg'],
+        path: '/api/v1/profile',
+      }),
+    );
   });
 });

@@ -7,8 +7,9 @@ import {
   Max,
   MaxLength,
   Matches,
-  IsIn,
+  IsEnum,
 } from 'class-validator';
+import { ActivityLevel, Gender } from '../../../common/domain.enums';
 
 export class CreateProfileDto {
   @IsOptional()
@@ -21,9 +22,8 @@ export class CreateProfileDto {
   @Max(100, { message: 'Tuổi tối đa là 100' })
   age?: number;
 
-  @IsString()
-  @IsIn(['MALE', 'FEMALE', 'OTHER'], { message: 'Giới tính không hợp lệ' })
-  gender: string;
+  @IsEnum(Gender, { message: 'Giới tính không hợp lệ' })
+  gender: Gender;
 
   @IsNumber({}, { message: 'Chiều cao phải là số' })
   @Min(50, { message: 'Chiều cao tối thiểu là 50 cm' })
@@ -35,11 +35,10 @@ export class CreateProfileDto {
   @Max(300, { message: 'Cân nặng tối đa là 300 kg' })
   weightKg: number;
 
-  @IsString()
-  @IsIn(['SEDENTARY', 'LIGHT', 'MODERATE', 'VERY_ACTIVE'], {
+  @IsEnum(ActivityLevel, {
     message: 'Mức độ vận động không hợp lệ',
   })
-  activityLevel: string;
+  activityLevel: ActivityLevel;
 
   @IsString()
   @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {

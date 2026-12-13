@@ -11,6 +11,10 @@ import { UserProfile } from '../../entities/user-profile.entity';
 import { TaskInitModule } from '../task-init/task-init.module';
 import { DashboardService } from './dashboard.service';
 import { DashboardController } from './dashboard.controller';
+import { ProgressService } from './services/progress.service';
+import { MotivationalMessageService } from './services/motivational-message.service';
+import { TaskActionService } from './services/task-action.service';
+import { QuantitativeService } from './services/quantitative.service';
 
 @Module({
   imports: [
@@ -27,7 +31,18 @@ import { DashboardController } from './dashboard.controller';
     TaskInitModule,
   ],
   controllers: [DashboardController],
-  providers: [DashboardService],
-  exports: [DashboardService],
+  providers: [
+    DashboardService,
+    ProgressService,
+    MotivationalMessageService,
+    TaskActionService,
+    QuantitativeService,
+  ],
+  exports: [
+    DashboardService,
+    ProgressService,
+    TaskActionService,
+    QuantitativeService,
+  ],
 })
 export class DashboardModule {}

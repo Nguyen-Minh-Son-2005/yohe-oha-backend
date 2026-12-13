@@ -11,6 +11,7 @@ import {
 } from 'typeorm';
 import { User } from './user.entity';
 import { QuantitativeLog } from './quantitative-log.entity';
+import { QuantitativeMetricType } from '../common/domain.enums';
 
 @Entity('quantitative_tasks')
 @Unique(['userId', 'taskDate', 'metricType'])
@@ -29,7 +30,7 @@ export class QuantitativeTask {
   taskDate: string; // YYYY-MM-DD
 
   @Column({ type: 'varchar', length: 50, name: 'metric_type' })
-  metricType: string; // WATER, STEPS
+  metricType: QuantitativeMetricType;
 
   @Column({ type: 'int', name: 'current_value', default: 0 })
   currentValue: number;

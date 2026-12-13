@@ -8,6 +8,12 @@ import {
   JoinColumn,
 } from 'typeorm';
 import { User } from './user.entity';
+import {
+  ActivityLevel,
+  BmiCategory,
+  Gender,
+  HealthMode,
+} from '../common/domain.enums';
 
 @Entity('user_profiles')
 export class UserProfile {
@@ -28,7 +34,7 @@ export class UserProfile {
   age: number;
 
   @Column({ type: 'varchar', length: 10 })
-  gender: string; // MALE, FEMALE, OTHER
+  gender: Gender;
 
   @Column({ type: 'float', name: 'height_cm' })
   heightCm: number;
@@ -37,10 +43,15 @@ export class UserProfile {
   weightKg: number;
 
   @Column({ type: 'varchar', length: 50, name: 'activity_level' })
-  activityLevel: string; // SEDENTARY, LIGHT, MODERATE, VERY_ACTIVE
+  activityLevel: ActivityLevel;
 
-  @Column({ type: 'varchar', length: 50, name: 'health_mode', default: 'HEALTHY_NEUTRAL' })
-  healthMode: string;
+  @Column({
+    type: 'varchar',
+    length: 50,
+    name: 'health_mode',
+    default: HealthMode.HEALTHY_NEUTRAL,
+  })
+  healthMode: HealthMode;
 
   @Column({ type: 'varchar', length: 10, name: 'wake_time' })
   wakeTime: string; // HH:mm
@@ -58,7 +69,7 @@ export class UserProfile {
   bmi: number;
 
   @Column({ type: 'varchar', length: 50, name: 'bmi_category', nullable: true })
-  bmiCategory?: string; // UNDERWEIGHT, NORMAL, OVERWEIGHT, OBESE_I, OBESE_II
+  bmiCategory?: BmiCategory;
 
   @Column({ type: 'int', name: 'target_calories', nullable: true })
   targetCalories?: number;

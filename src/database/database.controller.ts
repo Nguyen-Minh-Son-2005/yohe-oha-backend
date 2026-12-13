@@ -9,14 +9,12 @@ export class DatabaseController {
   async checkConnection() {
     try {
       const result = await this.dataSource.query(
-        'SELECT current_database() AS database, current_user AS username, NOW() AS server_time',
+        'SELECT 1 AS ok, NOW() AS server_time',
       );
 
       return {
         status: 'connected',
         message: 'NestJS đã kết nối PostgreSQL thành công!',
-        database: result[0].database,
-        username: result[0].username,
         serverTime: result[0].server_time,
       };
     } catch {
