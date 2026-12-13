@@ -341,6 +341,109 @@ describe('DashboardService (Pure-Read GET, Lazy Init, Transaction & Idempotency)
     expect(res.mainTasks[0].title).toBe('Bữa sáng lành mạnh');
   });
 
+  it('getTodayDashboard should order post-midnight tasks after daytime tasks relative to 04:30 boundary', async () => {
+    const taskRepo = {
+      count: jest.fn().mockResolvedValue(3),
+      find: jest.fn().mockResolvedValue([
+        {
+          id: 't-sleep',
+          userId: 'u1',
+          taskDate: '2026-12-13',
+          title: 'Chuẩn bị ngủ & Thả lỏng',
+          category: 'SLEEP',
+          taskType: 'MAIN',
+          startTime: '00:00',
+          endTime: '01:00',
+          bufferMinutes: 30,
+          basePoints: 10,
+          status: 'UPCOMING',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 't-breakfast',
+          userId: 'u1',
+          taskDate: '2026-12-13',
+          title: 'Bữa sáng lành mạnh',
+          category: 'MEAL',
+          taskType: 'MAIN',
+          startTime: '07:00',
+          endTime: '07:45',
+          bufferMinutes: 30,
+          basePoints: 10,
+          status: 'UPCOMING',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+        {
+          id: 't-dinner',
+          userId: 'u1',
+          taskDate: '2026-12-13',
+          title: 'Bữa tối thanh nhẹ',
+          category: 'MEAL',
+          taskType: 'MAIN',
+          startTime: '19:00',
+          endTime: '19:45',
+          bufferMinutes: 30,
+          basePoints: 10,
+          status: 'UPCOMING',
+          metadata: {},
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        },
+      ]),
+    };
+    const quantRepo = {
+      count: jest.fn().mockResolvedValue(2),
+      find: jest.fn().mockResolvedValue([]),
+    };
+    const progressRepo = {
+      findOne: jest.fn().mockResolvedValue(null),
+    };
+    const messageRepo = {
+      find: jest.fn().mockResolvedValue([]),
+    };
+    const configRepo = {
+      manager: {
+        find: jest.fn().mockResolvedValue([
+          { configKey: 'day_boundary_time', configValue: '04:30' },
+          { configKey: 'default_timezone', configValue: 'Asia/Ho_Chi_Minh' },
+        ]),
+      },
+    };
+    const profileRepo = {
+      findOne: jest.fn().mockResolvedValue({
+        userId: 'u1',
+        timezone: 'Asia/Ho_Chi_Minh',
+        sleepTime: '00:00',
+        wakeTime: '06:15',
+      }),
+    };
+
+    const progressService = new ProgressService();
+    const messageService = new MotivationalMessageService(messageRepo as any);
+    const service = new DashboardService(
+      { transaction: jest.fn() } as any,
+      taskRepo as any,
+      quantRepo as any,
+      progressRepo as any,
+      configRepo as any,
+      profileRepo as any,
+      {} as any,
+      progressService,
+      messageService,
+    );
+
+    const res = await service.getTodayDashboard('u1');
+    expect(res.mainTasks.map((t) => t.startTime)).toEqual([
+      '07:00',
+      '19:00',
+      '00:00',
+    ]);
+  });
+
   it('getTodayDashboard should reuse cached profile, time configs, and messages on subsequent calls', async () => {
     const cacheStore = new Map<string, unknown>();
     const cacheManager = {

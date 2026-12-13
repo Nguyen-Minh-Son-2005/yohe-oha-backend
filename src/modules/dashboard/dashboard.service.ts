@@ -19,6 +19,7 @@ import {
   evaluateTimeWindow,
   getEffectiveDate,
   getZonedClock,
+  normalizeMinutesForDayBoundary,
 } from '../../common/time.utils';
 import {
   SerializedTaskDto,
@@ -108,11 +109,17 @@ export class DashboardService {
       this.messageService.getRandomMessage(clock, profile, dayBoundaryTime),
     ]);
 
-    // Pure-read dynamic status evaluation in RAM (no DB writes during GET)
+    // Pure-read dynamic status evaluation in RAM (no DB writes during GET),
+    // ordered chronologically across the 04:30 biological day boundary.
+    const orderedTasks = [...allTasks].sort(
+      (a, b) =>
+        normalizeMinutesForDayBoundary(a.startTime, dayBoundaryTime) -
+        normalizeMinutesForDayBoundary(b.startTime, dayBoundaryTime),
+    );
     const mainTasks: SerializedTaskDto[] = [];
     const miniEvents: SerializedTaskDto[] = [];
 
-    for (const task of allTasks) {
+    for (const task of orderedTasks) {
       if (task.taskType === TaskType.MINI_EVENT) {
         let remainingSeconds = 0;
         let computedStatus = task.status;

@@ -31,6 +31,15 @@ export function toMinutes(timeStr: string): number {
   return h * 60 + m;
 }
 
+export function normalizeMinutesForDayBoundary(
+  timeStr: string,
+  dayBoundaryTime: string = DEFAULT_DAY_BOUNDARY,
+): number {
+  const boundaryMins = toMinutes(dayBoundaryTime);
+  const mins = toMinutes(timeStr);
+  return mins < boundaryMins ? mins + 1440 : mins;
+}
+
 export function addMinutesToTimeStr(
   timeStr: string,
   deltaMinutes: number,
