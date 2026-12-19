@@ -6,6 +6,8 @@ import {
   HealthMode,
   QuantitativeMetricType,
   TaskCategory,
+  TaskCheckType,
+  TaskStatus,
   TaskType,
 } from '../src/common/domain.enums';
 import {
@@ -27,6 +29,14 @@ import {
 } from '../src/domain/schedule.planner';
 import { normalizeMinutesForDayBoundary } from '../src/common/time.utils';
 import { resolveCheckTimePolicy } from '../src/domain/check-time-policy';
+import {
+  DEFAULT_MINI_EVENT_CATALOG,
+  evaluateScheduledMiniEventStatus,
+  pickPostCheckBonusMiniEvent,
+  planDailyMiniEvents,
+  resolveMiniEventCatalog,
+} from '../src/domain/mini-event.selector';
+import { calculateWeeklyDisciplineStats } from '../src/domain/weekly-stats.calculator';
 
 describe('Pure Domain Layer (HealthMetricsCalculator & SchedulePlanner)', () => {
   it('classifyBmiAsia should return all 5 WHO WPRO Asian levels', () => {
@@ -499,7 +509,12 @@ describe('Chặng 1 — Personalized Schedule Planner Personas (13 scenarios)', 
     };
     const plan = planDailyTasks(input);
     assertHardScheduleInvariants(plan, input);
-    expect(plan.tasks.some((t) => t.category === TaskCategory.REST)).toBe(false);
+    expect(
+      plan.tasks.some(
+        (t) =>
+          t.taskType === TaskType.MAIN && t.category === TaskCategory.REST,
+      ),
+    ).toBe(false);
   });
 
   it('Persona 13: Lịch tuần 7 ngày phân biệt T2-T7 đi làm với Chủ nhật nghỉ', () => {
@@ -567,5 +582,206 @@ describe('Chặng 1 — Personalized Schedule Planner Personas (13 scenarios)', 
     expect(chronicModerate.waterMaxMl).toBe(2800);
     expect(chronicModerate.stepsRestWarningThreshold).toBe(13000);
     expect(chronicModerate.stepsHardMax).toBe(15000);
+  });
+});
+
+describe('Chặng 2 — MiniEventSelector & WeeklyStatsCalculator', () => {
+  it('resolveMiniEventCatalog should parse Admin JSON config, skip inactive items and fallback on bad JSON', () => {
+    const customJson = JSON.stringify([
+      {
+        key: 'admin_event_1',
+        title: 'Thở sâu 3 phút',
+        tip: 'Hít sâu và thở chậm.',
+        category: 'REST',
+        timeSlot: 'WORKING',
+        basePoints: 15,
+        durationMinutes: 10,
+        isActive: true,
+      },
+      {
+        key: 'disabled_event',
+        title: 'Đã tắt',
+        tip: 'Không hiển thị.',
+        isActive: false,
+      },
+    ]);
+    const parsed = resolveMiniEventCatalog(customJson);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].key).toBe('admin_event_1');
+    expect(parsed[0].basePoints).toBe(15);
+    expect(parsed[0].durationMinutes).toBe(10);
+
+    expect(resolveMiniEventCatalog('not-valid-json')).toEqual(
+      DEFAULT_MINI_EVENT_CATALOG,
+    );
+    expect(resolveMiniEventCatalog('[]')).toEqual(DEFAULT_MINI_EVENT_CATALOG);
+  });
+
+  it('planDailyMiniEvents should emit 1 IMMEDIATE + up to 2 SCHEDULED_SLOT events strictly outside sleep window', () => {
+    const events = planDailyMiniEvents({
+      currentTimeStr: '08:00',
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      workStartTime: '08:30',
+      workEndTime: '17:30',
+      isWeekendSchedule: false,
+      isWorkDay: true,
+      existingMainTasks: [
+        { startTime: '07:00', endTime: '07:45' },
+        { startTime: '12:00', endTime: '12:45' },
+        { startTime: '19:00', endTime: '19:45' },
+        { startTime: '23:00', endTime: '00:00' },
+      ],
+      randomSeed: 'user-1:2026-12-14',
+    });
+
+    expect(events.length).toBeGreaterThanOrEqual(2);
+    expect(events[0].metadata.triggerMode).toBe('IMMEDIATE');
+    expect(events[0].startTime).toBe('08:00');
+
+    const scheduled = events.filter(
+      (e) => e.metadata.triggerMode === 'SCHEDULED_SLOT',
+    );
+    expect(scheduled.length).toBeGreaterThanOrEqual(1);
+    for (const ev of scheduled) {
+      const start = normalizeMinutesForDayBoundary(ev.startTime, '04:30');
+      const end = normalizeMinutesForDayBoundary(ev.endTime, '04:30');
+      expect(start).toBeGreaterThanOrEqual(
+        normalizeMinutesForDayBoundary('08:35', '04:30'),
+      );
+      expect(end).toBeLessThanOrEqual(
+        normalizeMinutesForDayBoundary('22:30', '04:30'),
+      );
+    }
+  });
+
+  it('evaluateScheduledMiniEventStatus handles UPCOMING, ONGOING and MISSED windows', () => {
+    expect(
+      evaluateScheduledMiniEventStatus({
+        startTime: '15:00',
+        endTime: '15:15',
+        status: TaskStatus.UPCOMING,
+        currentTimeStr: '14:55',
+      }).status,
+    ).toBe(TaskStatus.UPCOMING);
+
+    const ongoing = evaluateScheduledMiniEventStatus({
+      startTime: '15:00',
+      endTime: '15:15',
+      status: TaskStatus.UPCOMING,
+      currentTimeStr: '15:05',
+      currentSecond: 30,
+    });
+    expect(ongoing.status).toBe(TaskStatus.ONGOING);
+    expect(ongoing.remainingSeconds).toBe(570);
+
+    expect(
+      evaluateScheduledMiniEventStatus({
+        startTime: '15:00',
+        endTime: '15:15',
+        status: TaskStatus.UPCOMING,
+        currentTimeStr: '15:15',
+      }).status,
+    ).toBe(TaskStatus.MISSED);
+  });
+
+  it('pickPostCheckBonusMiniEvent enforces sleep window, active lock, daily cap and chance', () => {
+    const spawned = pickPostCheckBonusMiniEvent({
+      currentTimeStr: '14:00',
+      wakeTime: '06:30',
+      sleepTime: '23:00',
+      isWeekendSchedule: false,
+      isWorkDay: true,
+      existingDailyMiniEventCount: 1,
+      hasActiveMiniEvent: false,
+      usedTemplateKeys: ['stretch_shoulders'],
+      config: { maxDailyMiniEvents: 4, postCheckChance: 0.5 },
+      randomValue: 0.2,
+      pickRandomValue: 0.1,
+    });
+    expect(spawned).not.toBeNull();
+    expect(spawned?.metadata.triggerMode).toBe('IMMEDIATE');
+
+    // Blocked when another mini event is active
+    expect(
+      pickPostCheckBonusMiniEvent({
+        currentTimeStr: '14:00',
+        wakeTime: '06:30',
+        sleepTime: '23:00',
+        isWeekendSchedule: false,
+        isWorkDay: true,
+        existingDailyMiniEventCount: 1,
+        hasActiveMiniEvent: true,
+        usedTemplateKeys: [],
+        randomValue: 0.0,
+      }),
+    ).toBeNull();
+
+    // Blocked during sleep window
+    expect(
+      pickPostCheckBonusMiniEvent({
+        currentTimeStr: '23:10',
+        wakeTime: '06:30',
+        sleepTime: '23:00',
+        isWeekendSchedule: false,
+        isWorkDay: true,
+        existingDailyMiniEventCount: 1,
+        hasActiveMiniEvent: false,
+        usedTemplateKeys: [],
+        randomValue: 0.0,
+      }),
+    ).toBeNull();
+  });
+
+  it('calculateWeeklyDisciplineStats computes Method A streak, keeps morning streak and averages only active days', () => {
+    // Today is Saturday 2026-12-19, profile created Thursday 2026-12-17 (3 active days: T5, T6, T7)
+    const stats = calculateWeeklyDisciplineStats({
+      effectiveToday: '2026-12-19',
+      profileCreatedDate: '2026-12-17',
+      progressRecords: [
+        { progressDate: '2026-12-17', completionRate: 85 },
+        { progressDate: '2026-12-18', completionRate: 90 },
+        { progressDate: '2026-12-19', completionRate: 25 },
+      ],
+      taskRecords: [
+        // Thu: all required COMPLETED (even buffer 1x counts for Method A!)
+        { taskDate: '2026-12-17', taskType: TaskType.MAIN, status: TaskStatus.COMPLETED, metadata: { isRequired: true } },
+        { taskDate: '2026-12-17', taskType: TaskType.MAIN, status: TaskStatus.UPCOMING, metadata: { isRequired: false } },
+        // Fri: all required COMPLETED
+        { taskDate: '2026-12-18', taskType: TaskType.MAIN, status: TaskStatus.COMPLETED, metadata: { isRequired: true } },
+        // Sat (today): not finished yet -> streak still kept at 2 from Thu + Fri
+        { taskDate: '2026-12-19', taskType: TaskType.MAIN, status: TaskStatus.COMPLETED, metadata: { isRequired: true } },
+        { taskDate: '2026-12-19', taskType: TaskType.MAIN, status: TaskStatus.UPCOMING, metadata: { isRequired: true } },
+      ],
+      quantitativeRecords: [
+        { taskDate: '2026-12-17', metricType: QuantitativeMetricType.WATER, currentValue: 2000 },
+        { taskDate: '2026-12-18', metricType: QuantitativeMetricType.WATER, currentValue: 2200 },
+        { taskDate: '2026-12-19', metricType: QuantitativeMetricType.WATER, currentValue: 600 },
+        { taskDate: '2026-12-17', metricType: QuantitativeMetricType.STEPS, currentValue: 6000 },
+        { taskDate: '2026-12-18', metricType: QuantitativeMetricType.STEPS, currentValue: 9000 },
+        { taskDate: '2026-12-19', metricType: QuantitativeMetricType.STEPS, currentValue: 3000 },
+      ],
+      checkLogs: [
+        { taskDate: '2026-12-17', checkType: TaskCheckType.EXACT_WINDOW },
+        { taskDate: '2026-12-18', checkType: TaskCheckType.BUFFER_WINDOW },
+        { taskDate: '2026-12-19', checkType: TaskCheckType.EXACT_WINDOW },
+        { taskDate: '2026-12-19', checkType: TaskCheckType.MINI_EVENT }, // excluded from MAIN on-time rate
+      ],
+    });
+
+    expect(stats.weekStartDate).toBe('2026-12-14');
+    expect(stats.weekEndDate).toBe('2026-12-20');
+    expect(stats.activeDaysCount).toBe(3);
+    expect(stats.currentStreak).toBe(2);
+    expect(stats.averageCompletionRate).toBe(66.7);
+    expect(stats.onTimeCheckInRate).toBe(67); // 2/3 MAIN checks
+    expect(stats.totalMainChecksInWeek).toBe(3);
+    expect(stats.averageWaterMl).toBe(1600); // (2000+2200+600)/3
+    expect(stats.averageSteps).toBe(6000); // (6000+9000+3000)/3
+    expect(stats.days[0].status).toBe('INACTIVE'); // Mon before account creation
+    expect(stats.days[3].status).toBe('COMPLETED'); // Thu
+    expect(stats.days[4].status).toBe('COMPLETED'); // Fri
+    expect(stats.days[5].status).toBe('TODAY_IN_PROGRESS'); // Sat
+    expect(stats.days[6].status).toBe('FUTURE'); // Sun
   });
 });

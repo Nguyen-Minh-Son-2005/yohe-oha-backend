@@ -18,6 +18,10 @@ import {
   calculateCalorieSplit,
   resolveEffectiveHealthMode,
 } from './health-metrics.calculator';
+import {
+  MiniEventTemplate,
+  planDailyMiniEvents,
+} from './mini-event.selector';
 
 export interface PlannedTaskSpec {
   title: string;
@@ -60,6 +64,9 @@ export interface DailyPlanInput {
   currentTimeStr: string;
   dayBoundaryTime?: string;
   applyMidDayRule: boolean;
+  miniEventCatalog?: MiniEventTemplate[];
+  miniEventDurationMinutes?: number;
+  miniEventRandomSeed?: string;
 }
 
 export interface DailyPlanResult {
@@ -755,23 +762,24 @@ export function planDailyTasks(input: DailyPlanInput): DailyPlanResult {
     },
   });
 
-  tasks.push({
-    title: isSunday
-      ? 'Thư giãn cổ vai & Hít thở sâu 5 phút'
-      : 'Vươn vai và xoay khớp 5 nhịp',
-    category: TaskCategory.EXERCISE,
-    taskType: TaskType.MINI_EVENT,
-    startTime: input.currentTimeStr,
-    endTime: '23:59',
-    durationMinutes: 15,
-    bufferMinutes: 0,
-    basePoints: 10,
-    metadata: {
-      tip: 'Đứng dậy hít thở sâu và kéo giãn cột sống.',
-      isRequired: false,
-      isWeekendSchedule,
-    },
+  const plannedMiniEvents = planDailyMiniEvents({
+    currentTimeStr: input.currentTimeStr,
+    wakeTime: input.wakeTime,
+    sleepTime: input.sleepTime,
+    workStartTime: input.workStartTime,
+    workEndTime: input.workEndTime,
+    isWeekendSchedule,
+    isWorkDay,
+    dayBoundaryTime: dayBoundaryStr,
+    existingMainTasks: tasks.map((t) => ({
+      startTime: t.startTime,
+      endTime: t.endTime,
+    })),
+    catalog: input.miniEventCatalog,
+    defaultDurationMinutes: input.miniEventDurationMinutes,
+    randomSeed: input.miniEventRandomSeed,
   });
+  tasks.push(...plannedMiniEvents);
 
   // Sort MAIN tasks chronologically along biological day axis (04:30 -> 04:29+1)
   tasks.sort((a, b) => {

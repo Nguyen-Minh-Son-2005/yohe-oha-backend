@@ -8,10 +8,12 @@ import {
 import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
 import { DataSource } from 'typeorm';
 import { DailyTask } from '../../../entities/daily-task.entity';
+import { SystemConfig } from '../../../entities/system-config.entity';
 import { TaskCheckLog } from '../../../entities/task-check-log.entity';
 import { UserProfile } from '../../../entities/user-profile.entity';
 import { loadCachedTimeConfigs } from '../../../common/cache-keys';
 import {
+  DEFAULT_WORK_DAYS,
   TaskCategory,
   TaskCheckType,
   TaskStatus,
@@ -20,8 +22,18 @@ import {
 import { evaluateTimeWindow, getZonedClock } from '../../../common/time.utils';
 import { resolveCheckTimePolicy } from '../../../domain/check-time-policy';
 import {
+  evaluateScheduledMiniEventStatus,
+  pickPostCheckBonusMiniEvent,
+  resolveMiniEventConfig,
+} from '../../../domain/mini-event.selector';
+import {
+  getIsoWeekdayFromDateStr,
+  normalizeUserPreferences,
+} from '../../../domain/schedule.planner';
+import {
   CheckTaskResponseDto,
   CompleteMiniEventResponseDto,
+  SerializedTaskDto,
   serializeTask,
 } from '../dto/dashboard-response.dto';
 import { ProgressService } from './progress.service';
@@ -162,6 +174,91 @@ export class TaskActionService {
       const updatedProgress =
         await this.progressService.recomputeAndSaveProgress(manager, progress);
 
+      let spawnedMiniEventDto: SerializedTaskDto | null = null;
+      if (
+        task.category !== TaskCategory.SLEEP &&
+        !timePolicy.isOfflineSync &&
+        typeof manager.find === 'function'
+      ) {
+        const [configs, todayMiniEvents] = await Promise.all([
+          manager.find(SystemConfig),
+          manager.find(DailyTask, {
+            where: {
+              userId,
+              taskDate: task.taskDate,
+              taskType: TaskType.MINI_EVENT,
+            },
+          }),
+        ]);
+        const miniConfig = resolveMiniEventConfig(configs);
+        const prefs = normalizeUserPreferences(profile?.preferences);
+        const isoDay = getIsoWeekdayFromDateStr(task.taskDate);
+        const workDays = prefs.workDays.length > 0 ? prefs.workDays : DEFAULT_WORK_DAYS;
+        const isWorkDay =
+          Boolean(profile?.workStartTime && profile?.workEndTime) &&
+          workDays.includes(isoDay);
+
+        const hasActiveMiniEvent = todayMiniEvents.some((ev) => {
+          if (ev.status === TaskStatus.COMPLETED) return false;
+          if (ev.metadata?.triggerMode === 'SCHEDULED_SLOT') {
+            return (
+              evaluateScheduledMiniEventStatus({
+                startTime: ev.startTime,
+                endTime: ev.endTime,
+                status: ev.status,
+                currentTimeStr: clock.timeStr,
+                currentSecond: serverNow.getUTCSeconds(),
+                dayBoundaryTime,
+              }).status === TaskStatus.ONGOING
+            );
+          }
+          if (!ev.durationMinutes) return false;
+          const expireAt =
+            new Date(ev.createdAt).getTime() + ev.durationMinutes * 60 * 1000;
+          return expireAt > serverNow.getTime();
+        });
+
+        const bonusSpec = pickPostCheckBonusMiniEvent({
+          currentTimeStr: clock.timeStr,
+          wakeTime: profile?.wakeTime,
+          sleepTime: profile?.sleepTime,
+          workStartTime: profile?.workStartTime,
+          workEndTime: profile?.workEndTime,
+          isWeekendSchedule: !isWorkDay,
+          isWorkDay,
+          dayBoundaryTime,
+          existingDailyMiniEventCount: todayMiniEvents.length,
+          hasActiveMiniEvent,
+          usedTemplateKeys: todayMiniEvents
+            .map((ev) => String(ev.metadata?.templateKey ?? ''))
+            .filter(Boolean),
+          config: miniConfig,
+        });
+
+        if (bonusSpec) {
+          const createdMini = manager.create(DailyTask, {
+            userId,
+            taskDate: task.taskDate,
+            title: bonusSpec.title,
+            category: bonusSpec.category,
+            taskType: TaskType.MINI_EVENT,
+            startTime: bonusSpec.startTime,
+            endTime: bonusSpec.endTime,
+            durationMinutes: bonusSpec.durationMinutes,
+            bufferMinutes: bonusSpec.bufferMinutes,
+            basePoints: bonusSpec.basePoints,
+            status: TaskStatus.UPCOMING,
+            metadata: bonusSpec.metadata,
+          });
+          const savedMini = await manager.save(DailyTask, createdMini);
+          spawnedMiniEventDto = serializeTask(
+            savedMini,
+            TaskStatus.ONGOING,
+            (savedMini.durationMinutes ?? miniConfig.defaultDurationMinutes) * 60,
+          );
+        }
+      }
+
       return {
         message: qualifiesDouble
           ? `Tuyệt vời! Bạn hoàn thành đúng khung giờ và nhận x2 điểm (+${pointsAwarded} điểm)!`
@@ -179,6 +276,7 @@ export class TaskActionService {
         clockSkewSeconds: timePolicy.clockSkewSeconds,
         task: serializeTask(savedTask),
         updatedProgress,
+        spawnedMiniEvent: spawnedMiniEventDto,
       };
     });
   }
@@ -246,14 +344,35 @@ export class TaskActionService {
         dayBoundaryTime,
       });
 
-      const isExpired =
-        task.status === TaskStatus.MISSED ||
-        (task.durationMinutes != null &&
-          timePolicy.evaluationTime.getTime() >
-            new Date(task.createdAt).getTime() + task.durationMinutes * 60 * 1000);
+      const clock = getZonedClock(timePolicy.evaluationTime, userTimezone);
+      if (task.metadata?.triggerMode === 'SCHEDULED_SLOT') {
+        const evalResult = evaluateScheduledMiniEventStatus({
+          startTime: task.startTime,
+          endTime: task.endTime,
+          status: task.status,
+          currentTimeStr: clock.timeStr,
+          currentSecond: timePolicy.evaluationTime.getUTCSeconds(),
+          dayBoundaryTime,
+        });
+        if (evalResult.isBeforeStart) {
+          throw new BadRequestException(
+            `Chưa đến thời gian xuất hiện mini event này (Bắt đầu lúc ${task.startTime})`,
+          );
+        }
+        if (evalResult.isExpired) {
+          throw new BadRequestException('Mini event đã hết thời gian thực hiện');
+        }
+      } else {
+        const isExpired =
+          task.status === TaskStatus.MISSED ||
+          (task.durationMinutes != null &&
+            timePolicy.evaluationTime.getTime() >
+              new Date(task.createdAt).getTime() +
+                task.durationMinutes * 60 * 1000);
 
-      if (isExpired) {
-        throw new BadRequestException('Mini event đã hết thời gian thực hiện');
+        if (isExpired) {
+          throw new BadRequestException('Mini event đã hết thời gian thực hiện');
+        }
       }
 
       task.status = TaskStatus.COMPLETED;

@@ -1,11 +1,12 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { Between, DataSource, Repository } from 'typeorm';
 import { DailyProgress } from '../../entities/daily-progress.entity';
 import { DailyTask } from '../../entities/daily-task.entity';
 import { QuantitativeTask } from '../../entities/quantitative-task.entity';
 import { SystemConfig } from '../../entities/system-config.entity';
+import { TaskCheckLog } from '../../entities/task-check-log.entity';
 import { UserProfile } from '../../entities/user-profile.entity';
 import { TaskInitService } from '../task-init/task-init.service';
 import {
@@ -20,18 +21,23 @@ import {
   getEffectiveDate,
   getZonedClock,
   normalizeMinutesForDayBoundary,
+  shiftDateString,
 } from '../../common/time.utils';
 import {
   SerializedTaskDto,
   TodayDashboardResponseDto,
   WeeklyPlanResponseDto,
+  WeeklyStatsResponseDto,
   serializeQuantTask,
   serializeTask,
 } from './dto/dashboard-response.dto';
 import {
+  getIsoWeekdayFromDateStr,
   planDailyTasks,
   planWeekSchedule,
 } from '../../domain/schedule.planner';
+import { evaluateScheduledMiniEventStatus } from '../../domain/mini-event.selector';
+import { calculateWeeklyDisciplineStats } from '../../domain/weekly-stats.calculator';
 import { computeProfileQuantitativeLimits } from '../../domain/health-metrics.calculator';
 import { MotivationalMessageService } from './services/motivational-message.service';
 import { ProgressService } from './services/progress.service';
@@ -131,14 +137,27 @@ export class DashboardService {
         let computedStatus = task.status;
 
         if (task.status !== TaskStatus.COMPLETED && task.durationMinutes) {
-          const createdAtMs = new Date(task.createdAt).getTime();
-          const expireAtMs = createdAtMs + task.durationMinutes * 60 * 1000;
-          remainingSeconds = Math.max(
-            0,
-            Math.floor((expireAtMs - now.getTime()) / 1000),
-          );
-          if (remainingSeconds === 0 && task.status === TaskStatus.UPCOMING) {
-            computedStatus = TaskStatus.MISSED;
+          if (task.metadata?.triggerMode === 'SCHEDULED_SLOT') {
+            const evalResult = evaluateScheduledMiniEventStatus({
+              startTime: task.startTime,
+              endTime: task.endTime,
+              status: task.status,
+              currentTimeStr: clock.timeStr,
+              currentSecond: now.getUTCSeconds(),
+              dayBoundaryTime,
+            });
+            computedStatus = evalResult.status;
+            remainingSeconds = evalResult.remainingSeconds;
+          } else {
+            const createdAtMs = new Date(task.createdAt).getTime();
+            const expireAtMs = createdAtMs + task.durationMinutes * 60 * 1000;
+            remainingSeconds = Math.max(
+              0,
+              Math.floor((expireAtMs - now.getTime()) / 1000),
+            );
+            if (remainingSeconds === 0 && task.status === TaskStatus.UPCOMING) {
+              computedStatus = TaskStatus.MISSED;
+            }
           }
         }
 
@@ -231,5 +250,95 @@ export class DashboardService {
       },
       effectiveDate,
     );
+  }
+
+  async getWeeklyStats(userId: string): Promise<WeeklyStatsResponseDto> {
+    const now = new Date();
+    const [profile, timeConfigs] = await Promise.all([
+      getOrSetCache(
+        this.cacheManager,
+        CACHE_KEYS.profileByUser(userId),
+        CACHE_TTL_MS.PROFILE,
+        () => this.profileRepository.findOne({ where: { userId } }),
+      ),
+      loadCachedTimeConfigs(this.configRepository.manager, this.cacheManager),
+    ]);
+    const { dayBoundaryTime, defaultTimezone } = timeConfigs;
+    const userTimezone = profile?.timezone || defaultTimezone;
+    const effectiveToday = getEffectiveDate(now, userTimezone, dayBoundaryTime);
+
+    const isoToday = getIsoWeekdayFromDateStr(effectiveToday);
+    const weekStartDate = shiftDateString(effectiveToday, 1 - isoToday);
+    const lookbackStartDate = shiftDateString(effectiveToday, -30);
+    const queryStartDate =
+      lookbackStartDate < weekStartDate ? lookbackStartDate : weekStartDate;
+
+    const profileCreatedDate = profile?.createdAt
+      ? getEffectiveDate(
+          new Date(profile.createdAt),
+          userTimezone,
+          dayBoundaryTime,
+        )
+      : effectiveToday;
+
+    const checkLogRepo = this.dataSource.getRepository(TaskCheckLog);
+
+    const [progressRecords, taskRecords, quantitativeRecords, rawCheckLogs] =
+      await Promise.all([
+        this.progressRepository.find({
+          where: {
+            userId,
+            progressDate: Between(queryStartDate, effectiveToday),
+          },
+          select: {
+            progressDate: true,
+            completionRate: true,
+          },
+        }),
+        this.taskRepository.find({
+          where: {
+            userId,
+            taskDate: Between(queryStartDate, effectiveToday),
+            taskType: TaskType.MAIN,
+          },
+          select: {
+            taskDate: true,
+            taskType: true,
+            status: true,
+            metadata: true,
+          },
+        }),
+        this.quantTaskRepository.find({
+          where: {
+            userId,
+            taskDate: Between(weekStartDate, effectiveToday),
+          },
+          select: {
+            taskDate: true,
+            metricType: true,
+            currentValue: true,
+          },
+        }),
+        checkLogRepo
+          .createQueryBuilder('log')
+          .innerJoin('log.task', 'task')
+          .select('log.checkType', 'checkType')
+          .addSelect('task.taskDate', 'taskDate')
+          .where('log.userId = :userId', { userId })
+          .andWhere('task.taskDate BETWEEN :start AND :end', {
+            start: weekStartDate,
+            end: effectiveToday,
+          })
+          .getRawMany<{ checkType: TaskCheckLog['checkType']; taskDate: string }>(),
+      ]);
+
+    return calculateWeeklyDisciplineStats({
+      effectiveToday,
+      profileCreatedDate,
+      progressRecords,
+      taskRecords,
+      quantitativeRecords,
+      checkLogs: rawCheckLogs,
+    });
   }
 }

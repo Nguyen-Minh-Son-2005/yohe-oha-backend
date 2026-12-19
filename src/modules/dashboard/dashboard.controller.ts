@@ -36,6 +36,11 @@ export class DashboardController {
     return this.dashboardService.getWeeklyPlan(user.id);
   }
 
+  @Get('dashboard/weekly-stats')
+  getWeeklyStats(@GetUser() user: User) {
+    return this.dashboardService.getWeeklyStats(user.id);
+  }
+
   @Throttle({
     short: { ttl: 3000, limit: 3 },
     medium: { ttl: 60000, limit: 30 },

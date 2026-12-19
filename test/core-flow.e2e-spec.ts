@@ -543,5 +543,30 @@ describe('Core User Flow on PostgreSQL (e2e)', () => {
     for (const d of weekBody.days.filter((x) => x.dayOfWeek >= 1 && x.dayOfWeek <= 6)) {
       expect(d.isWeekendSchedule).toBe(false);
     }
+
+    // 6. Stage 2: GET /api/v1/dashboard/weekly-stats returns real 7-day metrics
+    const statsRes = await request(server)
+      .get('/api/v1/dashboard/weekly-stats')
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    const statsBody = statsRes.body as {
+      weekStartDate: string;
+      weekEndDate: string;
+      currentStreak: number;
+      averageCompletionRate: number;
+      onTimeCheckInRate: number;
+      totalMainChecksInWeek: number;
+      averageWaterMl: number;
+      averageSteps: number;
+      activeDaysCount: number;
+      days: Array<{ dayOfWeek: number; status: string }>;
+    };
+    expect(statsBody.days).toHaveLength(7);
+    expect(statsBody.activeDaysCount).toBeGreaterThanOrEqual(1);
+    expect(typeof statsBody.currentStreak).toBe('number');
+    expect(typeof statsBody.onTimeCheckInRate).toBe('number');
+    if (checkableTask) {
+      expect(statsBody.totalMainChecksInWeek).toBeGreaterThanOrEqual(1);
+    }
   }, 30000);
 });

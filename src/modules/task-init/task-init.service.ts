@@ -22,6 +22,10 @@ import {
   planDailyTasks,
   planQuantitativeTasks,
 } from '../../domain/schedule.planner';
+import {
+  MiniEventSystemConfigValues,
+  resolveMiniEventConfig,
+} from '../../domain/mini-event.selector';
 
 export interface InitializeTasksOptions {
   applyMidDayRule: boolean;
@@ -87,8 +91,9 @@ export class TaskInitService {
     });
 
     if (existingTasksCount === 0) {
+      const miniEventConfig = await this.loadMiniEventConfig(manager);
       const planResult = planDailyTasks(
-        this.buildDailyPlanInput(profile, targetDate, options),
+        this.buildDailyPlanInput(profile, targetDate, options, miniEventConfig),
       );
 
       const tasksToCreate = planResult.tasks.map((t) =>
@@ -140,10 +145,21 @@ export class TaskInitService {
       .execute();
   }
 
+  private async loadMiniEventConfig(
+    manager: EntityManager,
+  ): Promise<MiniEventSystemConfigValues> {
+    if (typeof manager.find !== 'function') {
+      return resolveMiniEventConfig([]);
+    }
+    const configs = await manager.find(SystemConfig);
+    return resolveMiniEventConfig(configs);
+  }
+
   private buildDailyPlanInput(
     profile: UserProfile,
     targetDate: string,
     options: InitializeTasksOptions,
+    miniEventConfig?: MiniEventSystemConfigValues,
   ): DailyPlanInput {
     return {
       wakeTime: profile.wakeTime,
@@ -157,6 +173,9 @@ export class TaskInitService {
       currentTimeStr: options.currentTimeStr,
       dayBoundaryTime: options.dayBoundaryTime,
       applyMidDayRule: options.applyMidDayRule,
+      miniEventCatalog: miniEventConfig?.catalog,
+      miniEventDurationMinutes: miniEventConfig?.defaultDurationMinutes,
+      miniEventRandomSeed: `${profile.userId}:${targetDate}`,
     };
   }
 

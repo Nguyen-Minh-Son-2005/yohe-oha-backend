@@ -9,6 +9,10 @@ import {
   TaskType,
 } from '../../../common/domain.enums';
 import { WeekPlanDay } from '../../../domain/schedule.planner';
+import {
+  WeeklyDayStatResult,
+  WeeklyDisciplineStatsResult,
+} from '../../../domain/weekly-stats.calculator';
 import { QuantitativeSafetyLimits } from '../../../domain/health-metrics.calculator';
 import { DailyTask } from '../../../entities/daily-task.entity';
 import { QuantitativeTask } from '../../../entities/quantitative-task.entity';
@@ -89,6 +93,9 @@ export interface WeeklyPlanResponseDto {
   weeklyWarnings: string[];
 }
 
+export type WeeklyDayStatDto = WeeklyDayStatResult;
+export type WeeklyStatsResponseDto = WeeklyDisciplineStatsResult;
+
 export interface CheckTaskResponseDto {
   message: string;
   pointsAwarded: number;
@@ -102,6 +109,7 @@ export interface CheckTaskResponseDto {
   clockSkewSeconds?: number;
   task: SerializedTaskDto;
   updatedProgress: ProgressSummaryDto;
+  spawnedMiniEvent?: SerializedTaskDto | null;
 }
 
 export interface IncrementQuantitativeResponseDto {
