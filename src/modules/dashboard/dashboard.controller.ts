@@ -7,6 +7,7 @@ import {
   UseGuards,
   ParseUUIDPipe,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { DashboardService } from './dashboard.service';
 import { TaskActionService } from './services/task-action.service';
 import { QuantitativeService } from './services/quantitative.service';
@@ -35,6 +36,10 @@ export class DashboardController {
     return this.dashboardService.getWeeklyPlan(user.id);
   }
 
+  @Throttle({
+    short: { ttl: 3000, limit: 3 },
+    medium: { ttl: 60000, limit: 30 },
+  })
   @Post('tasks/:id/check')
   checkTask(
     @GetUser() user: User,
@@ -49,6 +54,10 @@ export class DashboardController {
     );
   }
 
+  @Throttle({
+    short: { ttl: 3000, limit: 3 },
+    medium: { ttl: 60000, limit: 30 },
+  })
   @Post('quantitative/:id/increment')
   incrementQuantitative(
     @GetUser() user: User,
@@ -63,6 +72,10 @@ export class DashboardController {
     );
   }
 
+  @Throttle({
+    short: { ttl: 3000, limit: 3 },
+    medium: { ttl: 60000, limit: 30 },
+  })
   @Post('mini-events/:id/complete')
   completeMiniEvent(
     @GetUser() user: User,

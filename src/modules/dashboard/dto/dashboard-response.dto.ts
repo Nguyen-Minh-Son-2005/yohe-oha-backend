@@ -9,6 +9,7 @@ import {
   TaskType,
 } from '../../../common/domain.enums';
 import { WeekPlanDay } from '../../../domain/schedule.planner';
+import { QuantitativeSafetyLimits } from '../../../domain/health-metrics.calculator';
 import { DailyTask } from '../../../entities/daily-task.entity';
 import { QuantitativeTask } from '../../../entities/quantitative-task.entity';
 
@@ -55,6 +56,9 @@ export interface SerializedQuantTaskDto {
   createdAt: Date;
   updatedAt: Date;
   percentage: number;
+  softWarningThreshold?: number;
+  maxSafeLimit?: number;
+  safetyNote?: string;
 }
 
 export interface ContextualMessageDto {
@@ -106,6 +110,9 @@ export interface IncrementQuantitativeResponseDto {
   pointsDiff: number;
   alreadyProcessed: boolean;
   updatedProgress: ProgressSummaryDto;
+  warningCode?: string | null;
+  warningTitle?: string | null;
+  warningMessage?: string | null;
 }
 
 export interface CompleteMiniEventResponseDto {
@@ -148,7 +155,25 @@ export function serializeTask(
 
 export function serializeQuantTask(
   q: QuantitativeTask,
+  limits?: QuantitativeSafetyLimits,
 ): SerializedQuantTaskDto {
+  let safetyFields: Partial<SerializedQuantTaskDto> = {};
+  if (limits) {
+    if (q.metricType === QuantitativeMetricType.WATER) {
+      safetyFields = {
+        softWarningThreshold: limits.waterWarningThresholdMl,
+        maxSafeLimit: limits.waterMaxMl,
+        safetyNote: `Giới hạn an toàn: ${limits.waterMaxMl} ml/ngày`,
+      };
+    } else if (q.metricType === QuantitativeMetricType.STEPS) {
+      safetyFields = {
+        softWarningThreshold: limits.stepsRestWarningThreshold,
+        maxSafeLimit: limits.stepsHardMax,
+        safetyNote: `Ngưỡng nên nghỉ ngơi: ${limits.stepsRestWarningThreshold} bước/ngày`,
+      };
+    }
+  }
+
   return {
     id: q.id,
     userId: q.userId,
@@ -166,5 +191,6 @@ export function serializeQuantTask(
       q.targetValue > 0
         ? Math.min(100, Math.round((q.currentValue / q.targetValue) * 100))
         : 0,
+    ...safetyFields,
   };
 }

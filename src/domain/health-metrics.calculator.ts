@@ -282,3 +282,179 @@ export function calculateHealthMetrics(
     calorieSplit,
   };
 }
+
+export interface QuantitativeSafetyLimits {
+  waterMaxMl: number;
+  waterWarningThresholdMl: number;
+  stepsRestWarningThreshold: number;
+  stepsHardMax: number;
+}
+
+export interface QuantitativeSafetyInput {
+  age?: number | null;
+  weightKg?: number | null;
+  activityLevel?: ActivityLevel | string | null;
+  bmiCategory?: BmiCategory | string | null;
+  healthMode?: HealthMode | string | null;
+  hasChronicCondition?: boolean | null;
+  targetWaterMl?: number | null;
+  targetSteps?: number | null;
+}
+
+const STEPS_REST_BASE_BY_ACTIVITY: Record<ActivityLevel, number> = {
+  [ActivityLevel.SEDENTARY]: 12000,
+  [ActivityLevel.LIGHT]: 15000,
+  [ActivityLevel.MODERATE]: 18000,
+  [ActivityLevel.VERY_ACTIVE]: 22000,
+};
+
+function roundToStep(value: number, step: number): number {
+  return Math.round(value / step) * step;
+}
+
+function ceilToStep(value: number, step: number): number {
+  return Math.ceil(value / step) * step;
+}
+
+/**
+ * Compute personalized daily safety limits & rest warnings for water intake and walking steps
+ * based on the user's weight, age, BMI tier, activity level, health mode, and chronic condition flag.
+ */
+export function calculateQuantitativeSafetyLimits(
+  input: QuantitativeSafetyInput,
+): QuantitativeSafetyLimits {
+  const age = input.age && input.age >= 12 ? input.age : 22;
+  const weightKg = input.weightKg && input.weightKg >= 20 ? input.weightKg : 60;
+  const activityLevel = (Object.values(ActivityLevel) as string[]).includes(
+    String(input.activityLevel ?? ''),
+  )
+    ? (input.activityLevel as ActivityLevel)
+    : ActivityLevel.LIGHT;
+  const bmiCategory = (Object.values(BmiCategory) as string[]).includes(
+    String(input.bmiCategory ?? ''),
+  )
+    ? (input.bmiCategory as BmiCategory)
+    : BmiCategory.NORMAL;
+  const hasChronicCondition = Boolean(input.hasChronicCondition);
+  const { effectiveHealthMode } = resolveEffectiveHealthMode(
+    input.healthMode,
+    hasChronicCondition,
+  );
+
+  const fallbackWaterTarget = Math.min(
+    3500,
+    Math.max(1500, Math.round((weightKg * 35) / 100) * 100),
+  );
+  const targetWaterMl =
+    input.targetWaterMl && input.targetWaterMl > 0
+      ? input.targetWaterMl
+      : fallbackWaterTarget;
+
+  const fallbackStepsTarget = STEP_GOALS[activityLevel] ?? 8000;
+  const targetSteps =
+    input.targetSteps && input.targetSteps > 0
+      ? input.targetSteps
+      : fallbackStepsTarget;
+
+  // --- Water daily safety limit (strict cap to prevent hyponatremia / fluid overload) ---
+  const isHighHydrationActivity =
+    !hasChronicCondition &&
+    (activityLevel === ActivityLevel.VERY_ACTIVE ||
+      effectiveHealthMode === HealthMode.GYM);
+
+  const waterFloorMax = ceilToStep(
+    targetWaterMl + (hasChronicCondition ? 200 : 400),
+    200,
+  );
+  const waterCeilingBase = hasChronicCondition
+    ? 2800
+    : age >= 65 || age < 16
+      ? 3400
+      : isHighHydrationActivity
+        ? 4600
+        : 4200;
+  const effectiveWaterCeiling = Math.max(waterFloorMax, waterCeilingBase);
+
+  const waterFromWeight =
+    roundToStep(weightKg * (hasChronicCondition ? 42 : 55), 200) +
+    (isHighHydrationActivity ? 200 : 0);
+
+  const waterMaxMl = Math.min(
+    effectiveWaterCeiling,
+    Math.max(waterFloorMax, waterFromWeight),
+  );
+  const waterWarningThresholdMl = Math.max(targetWaterMl, waterMaxMl - 400);
+
+  // --- Walking steps safety thresholds (looser limit, with rest warning when too high) ---
+  let rawRestThreshold = STEPS_REST_BASE_BY_ACTIVITY[activityLevel] ?? 15000;
+  if (effectiveHealthMode === HealthMode.GYM && !hasChronicCondition) {
+    rawRestThreshold += 2000;
+  }
+
+  if (hasChronicCondition) {
+    rawRestThreshold = Math.min(rawRestThreshold, targetSteps + 3000);
+  } else {
+    if (bmiCategory === BmiCategory.OBESE_II) {
+      rawRestThreshold *= 0.75;
+    } else if (
+      bmiCategory === BmiCategory.OBESE_I ||
+      bmiCategory === BmiCategory.UNDERWEIGHT
+    ) {
+      rawRestThreshold *= 0.85;
+    }
+    if (age >= 60 || age < 16) {
+      rawRestThreshold *= 0.85;
+    }
+  }
+
+  const stepsFloor = ceilToStep(targetSteps + 2000, 500);
+  const stepsRestWarningThreshold = Math.max(
+    stepsFloor,
+    roundToStep(rawRestThreshold, 500),
+  );
+
+  const stepsHardMax = hasChronicCondition
+    ? stepsRestWarningThreshold + 2000
+    : Math.min(
+        35000,
+        Math.max(
+          stepsRestWarningThreshold + 6000,
+          roundToStep(stepsRestWarningThreshold * 1.4, 500),
+        ),
+      );
+
+  return {
+    waterMaxMl,
+    waterWarningThresholdMl,
+    stepsRestWarningThreshold,
+    stepsHardMax,
+  };
+}
+
+/**
+ * Convenience helper to compute quantitative safety limits from a UserProfile entity (or null).
+ */
+export function computeProfileQuantitativeLimits(
+  profile: {
+    age?: number | null;
+    weightKg?: number | null;
+    activityLevel?: ActivityLevel | string | null;
+    bmiCategory?: BmiCategory | string | null;
+    healthMode?: HealthMode | string | null;
+    targetWaterMl?: number | null;
+    targetSteps?: number | null;
+    preferences?: { hasChronicCondition?: boolean } | null;
+  } | null | undefined,
+  fallbackTargets?: { targetWaterMl?: number; targetSteps?: number },
+): QuantitativeSafetyLimits {
+  return calculateQuantitativeSafetyLimits({
+    age: profile?.age,
+    weightKg: profile?.weightKg,
+    activityLevel: profile?.activityLevel,
+    bmiCategory: profile?.bmiCategory,
+    healthMode: profile?.healthMode,
+    hasChronicCondition: profile?.preferences?.hasChronicCondition,
+    targetWaterMl: profile?.targetWaterMl ?? fallbackTargets?.targetWaterMl,
+    targetSteps: profile?.targetSteps ?? fallbackTargets?.targetSteps,
+  });
+}

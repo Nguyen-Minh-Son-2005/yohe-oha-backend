@@ -32,6 +32,7 @@ import {
   planDailyTasks,
   planWeekSchedule,
 } from '../../domain/schedule.planner';
+import { computeProfileQuantitativeLimits } from '../../domain/health-metrics.calculator';
 import { MotivationalMessageService } from './services/motivational-message.service';
 import { ProgressService } from './services/progress.service';
 
@@ -180,6 +181,8 @@ export class DashboardService {
         })
       : null;
 
+    const quantLimits = computeProfileQuantitativeLimits(profile);
+
     return {
       date: effectiveDate,
       currentTime: clock.timeStr,
@@ -187,7 +190,9 @@ export class DashboardService {
       dayBoundaryTime,
       message,
       progress: progressSummary,
-      quantitativeTasks: quantitativeTasks.map((q) => serializeQuantTask(q)),
+      quantitativeTasks: quantitativeTasks.map((q) =>
+        serializeQuantTask(q, quantLimits),
+      ),
       mainTasks,
       miniEvents,
       scheduleWarnings: scheduleMeta?.warnings ?? [],

@@ -63,6 +63,12 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
           message = exception.message;
         }
       }
+
+      if (statusCode === (HttpStatus.TOO_MANY_REQUESTS as number)) {
+        error = 'Too Many Requests';
+        message =
+          'Thao tác quá nhiều! Bạn đang gửi yêu cầu quá nhanh, vui lòng đợi vài giây rồi thử lại.';
+      }
     } else if (exception instanceof Error) {
       this.logger.error(
         `Unhandled error on ${request.method} ${path}: ${exception.message}`,

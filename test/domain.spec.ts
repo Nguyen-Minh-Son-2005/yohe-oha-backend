@@ -10,6 +10,7 @@ import {
 } from '../src/common/domain.enums';
 import {
   calculateHealthMetrics,
+  calculateQuantitativeSafetyLimits,
   classifyBmiAsia,
   recommendHealthMode,
   resolveAgeFromProfileInput,
@@ -526,5 +527,45 @@ describe('Chặng 1 — Personalized Schedule Planner Personas (13 scenarios)', 
     expect(saturday.isWeekendSchedule).toBe(false);
     expect(sunday.dayOfWeek).toBe(7);
     expect(sunday.isWeekendSchedule).toBe(true);
+  });
+
+  it('calculateQuantitativeSafetyLimits should personalize water cap & looser step rest warning by user health', () => {
+    const underweightSedentary = calculateQuantitativeSafetyLimits({
+      age: 21,
+      weightKg: 42,
+      activityLevel: ActivityLevel.SEDENTARY,
+      bmiCategory: BmiCategory.UNDERWEIGHT,
+      targetWaterMl: 1500,
+      targetSteps: 6000,
+    });
+    expect(underweightSedentary.waterMaxMl).toBe(2400);
+    expect(underweightSedentary.stepsRestWarningThreshold).toBe(10000);
+    expect(underweightSedentary.stepsHardMax).toBe(16000);
+
+    const healthyGym = calculateQuantitativeSafetyLimits({
+      age: 26,
+      weightKg: 85,
+      activityLevel: ActivityLevel.VERY_ACTIVE,
+      bmiCategory: BmiCategory.NORMAL,
+      healthMode: HealthMode.GYM,
+      targetWaterMl: 3000,
+      targetSteps: 12000,
+    });
+    expect(healthyGym.waterMaxMl).toBe(4600);
+    expect(healthyGym.stepsRestWarningThreshold).toBe(24000);
+    expect(healthyGym.stepsHardMax).toBe(33500);
+
+    const chronicModerate = calculateQuantitativeSafetyLimits({
+      age: 55,
+      weightKg: 65,
+      activityLevel: ActivityLevel.MODERATE,
+      bmiCategory: BmiCategory.NORMAL,
+      hasChronicCondition: true,
+      targetWaterMl: 2300,
+      targetSteps: 10000,
+    });
+    expect(chronicModerate.waterMaxMl).toBe(2800);
+    expect(chronicModerate.stepsRestWarningThreshold).toBe(13000);
+    expect(chronicModerate.stepsHardMax).toBe(15000);
   });
 });

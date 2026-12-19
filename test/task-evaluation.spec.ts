@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { ThrottlerException } from '@nestjs/throttler';
 import {
   addMinutesToTimeStr,
   evaluateTimeWindow,
@@ -911,6 +912,154 @@ describe('JwtStrategy & GlobalHttpExceptionFilter', () => {
         details: ['Chiều cao tối thiểu là 50 cm', 'Cân nặng tối thiểu là 20 kg'],
         path: '/api/v1/profile',
       }),
+    );
+  });
+
+  it('GlobalHttpExceptionFilter should localize 429 ThrottlerException into Vietnamese spam error', () => {
+    const filter = new GlobalHttpExceptionFilter();
+    const jsonMock = jest.fn();
+    const statusMock = jest.fn(() => ({ json: jsonMock }));
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => ({ status: statusMock }),
+        getRequest: () => ({ method: 'POST', originalUrl: '/api/v1/quantitative/q1/increment' }),
+      }),
+    };
+
+    filter.catch(new ThrottlerException(), host as any);
+
+    expect(statusMock).toHaveBeenCalledWith(429);
+    expect(jsonMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: 429,
+        error: 'Too Many Requests',
+        message:
+          'Thao tác quá nhiều! Bạn đang gửi yêu cầu quá nhanh, vui lòng đợi vài giây rồi thử lại.',
+        path: '/api/v1/quantitative/q1/increment',
+      }),
+    );
+  });
+});
+
+describe('QuantitativeService (Personalized Health Limits & Warnings)', () => {
+  const createQuantMockManager = (quantTask: any, profile: any) => {
+    const progress = {
+      id: 'dp-q',
+      userId: quantTask.userId,
+      progressDate: quantTask.taskDate,
+      mainTaskPoints: 0,
+      quantitativePoints: 0,
+      eventVaultPoints: 0,
+      isVaultUnlocked: false,
+      completionRate: 0,
+    };
+    const createQueryBuilder = jest.fn((entity?: any) => ({
+      insert: jest.fn().mockReturnThis(),
+      into: jest.fn().mockReturnThis(),
+      values: jest.fn().mockReturnThis(),
+      orIgnore: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue(undefined),
+      setLock: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      getOne: jest.fn().mockResolvedValue(
+        entity?.name === 'DailyProgress' ? progress : quantTask,
+      ),
+    }));
+    return {
+      createQueryBuilder,
+      findOne: jest.fn((entity: any) => {
+        if (entity.name === 'UserProfile') return Promise.resolve(profile);
+        if (entity.name === 'QuantitativeLog') return Promise.resolve(null);
+        if (entity.name === 'DailyProgress') return Promise.resolve(progress);
+        return Promise.resolve(null);
+      }),
+      find: jest.fn((entity: any) => {
+        if (entity.name === 'QuantitativeTask') return Promise.resolve([quantTask]);
+        return Promise.resolve([]);
+      }),
+      create: jest.fn((_entity: any, obj: any) => obj),
+      save: jest.fn((_entity: any, obj: any) => Promise.resolve(obj)),
+    };
+  };
+
+  it('should warn when reaching personalized water max and reject further increments above cap', async () => {
+    const profile = {
+      userId: 'u1',
+      age: 21,
+      weightKg: 42,
+      activityLevel: ActivityLevel.SEDENTARY,
+      bmiCategory: 'UNDERWEIGHT',
+      targetWaterMl: 1500,
+      targetSteps: 6000,
+    }; // waterMaxMl = 2400
+    const waterTask = {
+      id: 'qw1',
+      userId: 'u1',
+      taskDate: '2026-12-14',
+      metricType: 'WATER',
+      currentValue: 2200,
+      targetValue: 1500,
+      unit: 'ml',
+      stepIncrement: 200,
+      maxPoints: 20,
+      pointsEarned: 20,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const manager = createQuantMockManager(waterTask, profile);
+    const service = new QuantitativeService(
+      { transaction: (cb: any) => cb(manager) } as any,
+      new ProgressService(),
+    );
+
+    const reachedRes = await service.incrementQuantitative('u1', 'qw1', 200);
+    expect(reachedRes.task.currentValue).toBe(2400);
+    expect(reachedRes.warningCode).toBe('WATER_LIMIT_REACHED');
+    expect(reachedRes.warningMessage).toContain('2400 ml');
+
+    await expect(service.incrementQuantitative('u1', 'qw1', 200)).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('should allow walking past target and emit rest warning when crossing personalized threshold, then block past hard max', async () => {
+    const profile = {
+      userId: 'u1',
+      age: 21,
+      weightKg: 42,
+      activityLevel: ActivityLevel.SEDENTARY,
+      bmiCategory: 'UNDERWEIGHT',
+      targetWaterMl: 1500,
+      targetSteps: 6000,
+    }; // stepsRestWarningThreshold = 10000, stepsHardMax = 16000
+    const stepsTask = {
+      id: 'qs1',
+      userId: 'u1',
+      taskDate: '2026-12-14',
+      metricType: 'STEPS',
+      currentValue: 9500,
+      targetValue: 6000,
+      unit: 'steps',
+      stepIncrement: 500,
+      maxPoints: 20,
+      pointsEarned: 20,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const manager = createQuantMockManager(stepsTask, profile);
+    const service = new QuantitativeService(
+      { transaction: (cb: any) => cb(manager) } as any,
+      new ProgressService(),
+    );
+
+    const warnRes = await service.incrementQuantitative('u1', 'qs1', 500);
+    expect(warnRes.task.currentValue).toBe(10000);
+    expect(warnRes.warningCode).toBe('STEPS_REST_RECOMMENDED');
+    expect(warnRes.warningMessage).toContain('10000');
+
+    stepsTask.currentValue = 16000;
+    await expect(service.incrementQuantitative('u1', 'qs1', 500)).rejects.toThrow(
+      BadRequestException,
     );
   });
 });
